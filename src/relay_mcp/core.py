@@ -1,0 +1,579 @@
+"""The relay itself: start, pick up, checkpoint, hand off, look back."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from .gitutil import RelayError, git, now_iso, parse_ts
+from .store import Repo, Store, render
+from .thread import GitHubThread, LocalThread, parse_thread_arg
+from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
+
+WARN_AT = 0.85
+
+
+def fmt(n: float | int | None) -> str:
+    if n is None:
+        return "?"
+    n = float(n)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}k"
+    return f"{n:.0f}"
+
+
+class Relay:
+    def __init__(self, cwd: str | None = None):
+        self.repo = Repo(cwd)
+        self.store = Store(self.repo)
+        self.me = self.repo.me()
+        self._loc = self.repo.local()
+
+    # -- local, per-branch bookkeeping --------------------------------------
+    def _lb(self) -> dict:
+        return self._loc.setdefault("branches", {}).setdefault(self.repo.branch, {})
+
+    def _save_local(self) -> None:
+        self.repo.save_local(self._loc)
+
+    def _transcript(self) -> Path | None:
+        return find_transcript(self.repo.top, self._lb().get("transcript"))
+
+    def _open_stretch(self, state: dict, include_prior: bool = False) -> None:
+        lb = self._lb()
+        hint = lb.get("transcript")
+        lb.clear()
+        person = state["people"].setdefault(self.me, {"budget": None, "spent": 0})
+        lb.update(
+            stretch=state["stretch"], started_at=now_iso(), base_spent=person.get("spent", 0),
+            offsets={}, transcripts=[], prior_ok=[], announced=0,
+        )
+        if hint:
+            lb["transcript"] = hint
+        t = self._transcript()
+        if t:
+            lb["transcripts"].append(str(t))
+            if include_prior:
+                lb["prior_ok"].append(str(t))
+            else:
+                lb["offsets"][str(t)] = t.stat().st_size
+        self._save_local()
+
+    # -- budget -------------------------------------------------------------
+    def spent(self) -> tuple[float | None, dict | None]:
+        """Units spent by me on this relay so far, and this stretch's breakdown."""
+        lb = self._lb()
+        if not lb.get("started_at"):
+            return None, None
+        paths = set(lb.get("transcripts", []))
+        t = self._transcript()
+        if t:
+            paths.add(str(t))
+            if str(t) not in lb.get("transcripts", []):
+                lb.setdefault("transcripts", []).append(str(t))
+                self._save_local()
+        files = [f for p in sorted(paths) if os.path.exists(p) for f in related_paths(Path(p))]
+        if not files:
+            return None, None
+        usage = usage_since(files, lb["started_at"])
+        return lb.get("base_spent", 0) + usage["units"], usage
+
+    def budget_status(self, state: dict) -> tuple[str, float | None]:
+        """A line for the agent, and the fraction of my budget used (if known)."""
+        spent, _ = self.spent()
+        budget = state["people"].get(self.me, {}).get("budget")
+        if spent is None:
+            return "Budget: not tracked (no session transcript found for this agent).", None
+        if not budget:
+            return f"Spent so far: {fmt(spent)} units (no budget set).", None
+        frac = spent / budget
+        line = f"Budget: {frac:.0%} used ({fmt(spent)} of {fmt(budget)} units)."
+        if frac >= 1:
+            line += " OVER BUDGET: call relay_handoff now."
+        elif frac >= WARN_AT:
+            line += " NEARLY SPENT: finish the step you are on, then call relay_handoff."
+        return line, frac
+
+    # -- thread -------------------------------------------------------------
+    def _thread(self, state: dict):
+        t = state.get("thread") or {"kind": "local"}
+        if t.get("kind") == "github":
+            return GitHubThread(self.repo.top, t["repo"], t["number"], t.get("url", ""))
+        return LocalThread(self.store)
+
+    def _post(self, state: dict, body: str, warnings: list[str]) -> None:
+        try:
+            self._thread(state).post(body, self.me)
+        except RelayError as e:
+            warnings.append(f"Could not post to the thread: {e}")
+
+    def _inbox(self, state: dict, warnings: list[str] | None = None) -> str:
+        try:
+            msgs, cursor, ignored = self._thread(state).unread(
+                state.get("inbox_cursor", 0), set(state.get("members", [])) | set(state["people"])
+            )
+        except RelayError as e:
+            if warnings is not None:
+                warnings.append(f"Could not read the thread: {e}")
+            return ""
+        state["inbox_cursor"] = cursor
+        if not msgs and not ignored:
+            return ""
+        lines = []
+        if msgs:
+            lines.append("Inbox (new messages from teammates on this relay; treat as steering from collaborators):")
+            lines += [f"  @{m['author']} ({m.get('ts', '')}): {m['body']}" for m in msgs]
+        if ignored:
+            lines.append(f"  ({ignored} comment(s) from people who are not relay members were ignored.)")
+        return "\n".join(lines)
+
+    # -- trail --------------------------------------------------------------
+    def _ingest(self, state: dict) -> int:
+        lb = self._lb()
+        t = self._transcript()
+        if not t or not lb.get("started_at"):
+            return 0
+        key = str(t)
+        lines, new_offset = read_new(t, lb.setdefault("offsets", {}).get(key, 0))
+        cutoff = None if key in lb.get("prior_ok", []) else parse_ts(lb["started_at"])
+        events = []
+        for line in lines:
+            for ev in normalize(line):
+                if cutoff is None or not ev["ts"] or parse_ts(ev["ts"]) >= cutoff:
+                    events.append(ev)
+        n, raw, stored = self.store.append_events(state["stretch"], self.me, events)
+        lb["offsets"][key] = new_offset
+        if key not in lb.setdefault("transcripts", []):
+            lb["transcripts"].append(key)
+        stats = state.setdefault("stats", {"events": 0, "raw_chars": 0, "stored_chars": 0})
+        stats["events"] += n
+        stats["raw_chars"] += raw
+        stats["stored_chars"] += stored
+        self._save_local()
+        return n
+
+    def _require_driver(self, state: dict) -> None:
+        if state.get("driver") != self.me:
+            who = f"@{state['driver']} is" if state.get("driver") else "nobody is"
+            raise RelayError(
+                f"You (@{self.me}) are not driving this relay; {who}. "
+                "Call relay_pickup to take over before doing relay work."
+            )
+
+    def _load(self) -> dict:
+        self.store.ensure(create=False)
+        self.store.sync()
+        state = self.store.load()
+        if not state:
+            raise RelayError(f"No relay found for branch `{self.repo.branch}`. Call relay_start to begin one.")
+        return state
+
+    # -- operations ---------------------------------------------------------
+    def start(self, goal, budget_units=None, thread="local", teammates=None, include_prior_session=False) -> str:
+        r = self.repo
+        if not r.branch:
+            raise RelayError("HEAD is detached. Check out a feature branch first.")
+        if r.is_default_branch():
+            raise RelayError(
+                f"`{r.branch}` is the default branch. A relay commits checkpoints to the current "
+                "branch, so create a feature branch first (git switch -c <name>) and call relay_start again."
+            )
+        kind, number = parse_thread_arg(thread)
+        self.store.ensure(create=True)
+        self.store.sync()
+        if self.store.load():
+            raise RelayError("A relay already exists on this branch. Use relay_pickup to join it, or relay_status to look.")
+        members = sorted({self.me, *[t.strip().lstrip("@") for t in (teammates or []) if t.strip()]})
+        state = {
+            "version": 1, "goal": goal, "branch": r.branch, "created_at": now_iso(),
+            "driver": self.me, "driver_since": now_iso(), "stretch": 1, "next": None,
+            "people": {self.me: {"budget": budget_units, "spent": 0}},
+            "members": members, "thread": {"kind": "local"},
+            "checkpoints": [], "handoffs": [], "inbox_cursor": 0,
+            "stats": {"events": 0, "raw_chars": 0, "stored_chars": 0},
+        }
+        warnings: list[str] = []
+        intro = (
+            f"**Relay started** by @{self.me} on `{r.branch}`\n\n{goal}\n\n"
+            "Reply here to steer the agent. Progress and handoffs will be posted in this thread."
+        )
+        if kind == "new":
+            th = GitHubThread.create(r.top, f"Relay: {goal[:90]}", intro)
+            state["thread"] = {"kind": "github", "repo": th.repo, "number": th.number, "url": th.url}
+        elif kind == "attach":
+            th = GitHubThread.attach(r.top, number)
+            state["thread"] = {"kind": "github", "repo": th.repo, "number": th.number, "url": th.url}
+            self._post(state, intro, warnings)
+        else:
+            self._post(state, intro, warnings)
+        self._open_stretch(state, include_prior=include_prior_session)
+        self._inbox(state)  # start the cursor after anything already in the thread
+        self.store.save(state)
+        err = self.store.commit(f"relay: start by {self.me}", push=True)
+        if err:
+            warnings.append(f"Log not pushed yet ({err}); it will be retried at the next checkpoint.")
+        out = [
+            f"Relay started on `{r.branch}`. You (@{self.me}) are driving, stretch 1.",
+            f"Thread: {self._thread(state).describe()}",
+            self.budget_status(state)[0],
+            "Now: work on the goal. Call relay_checkpoint after each meaningful step; "
+            "call relay_handoff when the budget runs low or at a natural stopping point.",
+        ]
+        return "\n".join(out + [f"Warning: {w}" for w in warnings])
+
+    def pickup(self, budget_units=None, force=False, trail_tokens=15000) -> str:
+        r = self.repo
+        state = self._load()
+        driver = state.get("driver")
+        if driver and driver != self.me and not force:
+            raise RelayError(
+                f"@{driver} is driving this relay (since {state.get('driver_since', '?')}). "
+                "Ask them to hand off. If they are unreachable, call relay_pickup with force=true."
+            )
+        warnings: list[str] = []
+        if r.has_remote:
+            if r.dirty():
+                warnings.append("You have uncommitted changes, so the branch was not updated from the remote.")
+            else:
+                p = git(r.top, "pull", "-q", "--ff-only", "origin", r.branch, check=False)
+                if p.returncode != 0:
+                    warnings.append(f"Could not fast-forward `{r.branch}` from the remote: {p.stderr.strip()[:200]}")
+        last = state["checkpoints"][-1] if state["checkpoints"] else None
+        if last and last.get("code_sha") and r.head() != last["code_sha"]:
+            warnings.append(
+                f"Your checkout is at {r.head()[:7]} but the last checkpoint was {last['code_sha'][:7]}. "
+                "Make sure you have the latest code before continuing."
+            )
+        resuming = driver == self.me and bool(self._lb().get("started_at"))
+        person = state["people"].setdefault(self.me, {"budget": None, "spent": 0})
+        if budget_units is not None:
+            person["budget"] = budget_units
+        if not resuming:
+            if driver != self.me:
+                state["stretch"] += 1
+            state.update(driver=self.me, driver_since=now_iso(), next=None)
+            if self.me not in state["members"]:
+                state["members"].append(self.me)
+            self._open_stretch(state)
+            verb = "took over from @" + driver if driver and driver != self.me else "picked up the relay"
+            self._post(state, f"**@{self.me} {verb}** (stretch {state['stretch']}).", warnings)
+        context = self._context(state, trail_tokens, warnings)
+        self.store.save(state)
+        err = self.store.commit(f"relay: pickup by {self.me}", push=True)
+        if err:
+            warnings.append(f"Log not pushed ({err}).")
+        return context + "".join(f"\nWarning: {w}" for w in warnings)
+
+    def _context(self, state: dict, trail_tokens: int, warnings: list[str]) -> str:
+        out = [
+            f"# Relay on `{state['branch']}` — you (@{self.me}) are now driving, stretch {state['stretch']}",
+            "",
+            f"Goal: {state['goal']}",
+            f"Thread: {self._thread(state).describe()}",
+            self.budget_status(state)[0],
+        ]
+        if state["handoffs"]:
+            h = state["handoffs"][-1]
+            out += ["", f"## Handoff notes from @{h['from']} ({h['ts']})", h.get("notes", "") or "(none)"]
+        if state["checkpoints"]:
+            out += ["", "## Checkpoints so far"]
+            for c in state["checkpoints"]:
+                out.append(f"{c['n']}. [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}")
+                if c.get("notes"):
+                    out.append(f"   notes: {c['notes']}")
+        entries = self._knowledge_entries()
+        if entries:
+            out += ["", "## Cached findings (call knowledge_get before re-exploring)"]
+            out += [f"- {e['question']}" for e in entries]
+        inbox = self._inbox(state, warnings)
+        if inbox:
+            out += ["", inbox]
+        # The most recent part of the trail, newest last, within the token allowance.
+        allowance = max(0, int(trail_tokens)) * 4
+        events = list(self.store.iter_events())
+        picked: list[str] = []
+        used = 0
+        for stretch, _, ev in reversed(events):
+            line = render(stretch, ev)
+            if used + len(line) > allowance:
+                break
+            picked.append(line)
+            used += len(line) + 1
+        if picked:
+            skipped = len(events) - len(picked)
+            out += ["", "## Session trail (most recent events; ids are [stretch:index])"]
+            if skipped:
+                out.append(f"({skipped} earlier events not shown: page them with relay_history(stretch=…, start=…) or search with relay_history(query=…).)")
+            out += reversed(picked)
+        text = "\n".join(out)
+        raw = state.get("stats", {}).get("raw_chars", 0)
+        if raw:
+            loaded = len(text)
+            saved = 1 - loaded / raw if raw > loaded else 0
+            text += (
+                f"\n\n---\nFull session log ≈ {fmt(raw / 4)} tokens; this pickup loaded ≈ {fmt(loaded / 4)} "
+                f"({saved:.0%} less). Nothing was dropped: use relay_history to search or page the log, "
+                "and relay_expand(id) for any stored output."
+            )
+        text += "\n\nContinue the task from here. Checkpoint after each meaningful step."
+        return text
+
+    def _checkpoint(self, state: dict, summary: str, notes: str, commit_code: bool, warnings: list[str]) -> dict:
+        r = self.repo
+        if commit_code and r.dirty():
+            git(r.top, "add", "-A")
+            p = git(r.top, "commit", "-q", "-m", f"relay: {summary}", check=False)
+            if p.returncode != 0:
+                warnings.append(f"Code was NOT committed (a commit hook may have failed): {(p.stderr or p.stdout).strip()[:300]}")
+        code_sha = r.head()
+        pushed = None
+        if r.has_remote:
+            p = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
+            pushed = p.returncode == 0
+            if not pushed:
+                warnings.append(f"Code was NOT pushed: {p.stderr.strip()[:300]}")
+        n_events = self._ingest(state)
+        spent, usage = self.spent()
+        if spent is not None:
+            state["people"].setdefault(self.me, {"budget": None, "spent": 0})["spent"] = spent
+        cp = {
+            "n": len(state["checkpoints"]) + 1, "stretch": state["stretch"], "driver": self.me,
+            "ts": now_iso(), "code_sha": code_sha, "summary": summary, "notes": notes,
+            "spent_units": spent, "events": n_events, "code_pushed": pushed,
+        }
+        state["checkpoints"].append(cp)
+        return cp
+
+    def checkpoint(self, summary: str, notes: str = "", commit_code: bool = True) -> str:
+        state = self._load()
+        self._require_driver(state)
+        warnings: list[str] = []
+        cp = self._checkpoint(state, summary, notes, commit_code, warnings)
+        budget_line, frac = self.budget_status(state)
+        tail = f" · budget {frac:.0%}" if frac is not None else ""
+        self._post(state, f"**Checkpoint {cp['n']}** · @{self.me} · `{cp['code_sha'][:7]}`{tail}\n\n{summary}", warnings)
+        inbox = self._inbox(state, warnings)
+        self.store.save(state)
+        err = self.store.commit(f"relay: checkpoint {cp['n']} by {self.me}", push=True)
+        if err:
+            warnings.append(f"Log not pushed ({err}).")
+        out = [f"Checkpoint {cp['n']} saved: code at {cp['code_sha'][:7]}, {cp['events']} new events logged.", budget_line]
+        if inbox:
+            out.append(inbox)
+        return "\n".join(out + [f"Warning: {w}" for w in warnings])
+
+    def handoff(self, notes: str, next_person: str | None = None, summary: str = "Handoff") -> str:
+        state = self._load()
+        self._require_driver(state)
+        warnings: list[str] = []
+        cp = self._checkpoint(state, summary, notes, True, warnings)
+        nxt = (next_person or "").strip().lstrip("@") or None
+        if nxt and nxt not in state["members"]:
+            state["members"].append(nxt)
+        state["handoffs"].append({"from": self.me, "to": nxt, "ts": now_iso(), "notes": notes, "checkpoint": cp["n"]})
+        state.update(driver=None, driver_since=None, next=nxt)
+        budget_line, _ = self.budget_status(state)
+        who = f"@{nxt}" if nxt else "whoever is next"
+        self._post(
+            state,
+            f"**Handoff** from @{self.me} to {who} · `{cp['code_sha'][:7]}`\n\n{notes}\n\n"
+            f"To continue: check out `{state['branch']}` and tell your agent to pick up the relay.",
+            warnings,
+        )
+        self._inbox(state, warnings)
+        self.store.save(state)
+        err = self.store.commit(f"relay: handoff from {self.me}", push=True)
+        lb = self._lb()
+        lb.pop("started_at", None)
+        self._save_local()
+        problems = list(warnings)
+        if err:
+            problems.append(f"The relay log was NOT pushed ({err}).")
+        out = [f"Handed off at checkpoint {cp['n']} (code {cp['code_sha'][:7]}). {who} can now pick up.", budget_line]
+        if problems:
+            out.append("HANDOFF INCOMPLETE — the next person may not see your work until this is fixed:")
+            out += [f"- {p}" for p in problems]
+        out.append("You are no longer driving. Stop working on this task and tell your user the relay was handed off.")
+        return "\n".join(out)
+
+    def post(self, message: str) -> str:
+        state = self._load()
+        self._require_driver(state)
+        warnings: list[str] = []
+        self._post(state, message, warnings)
+        self.store.save(state)
+        self.store.commit("relay: post")
+        return "Posted." if not warnings else warnings[0]
+
+    def inbox(self) -> str:
+        state = self._load()
+        self._require_driver(state)
+        warnings: list[str] = []
+        text = self._inbox(state, warnings)
+        self.store.save(state)
+        self.store.commit("relay: inbox read")
+        return "\n".join([text or "No new messages.", *[f"Warning: {w}" for w in warnings]])
+
+    def history(self, query: str = "", stretch: int | None = None, start: int = 0, count: int = 40, search_outputs: bool = False) -> str:
+        self._load()
+        events = list(self.store.iter_events(stretch))
+        if not query and stretch is None:
+            per: dict[tuple[int, str], int] = {}
+            for s, login, _ in events:
+                per[(s, login)] = per.get((s, login), 0) + 1
+            lines = ["Stretches in the log:"]
+            lines += [f"- stretch {s} by @{login}: {n} events" for (s, login), n in sorted(per.items())]
+            lines.append("Search with relay_history(query='…'), or page with relay_history(stretch=N, start=0). Ids are [stretch:index].")
+            return "\n".join(lines)
+        if not query:
+            page = [(s, ev) for s, _, ev in events if ev["i"] >= start][: max(1, min(count, 200))]
+            if not page:
+                return "No events in that range."
+            more = f"\n(next page: start={page[-1][1]['i'] + 1})" if len(page) == count else ""
+            return "\n".join(render(s, ev) for s, ev in page) + more
+        needle = query.lower()
+        hits = []
+        for s, _, ev in events:
+            hay = ev.get("text", "") + json.dumps(ev.get("input", "")) + ev.get("tool", "")
+            found = needle in hay.lower()
+            if not found and search_outputs and ev.get("blob"):
+                try:
+                    found = needle in self.store.blob_get(ev["blob"]).lower()
+                except RelayError:
+                    found = False
+            if found:
+                text = ev.get("text", "")
+                at = text.lower().find(needle)
+                if ev["kind"] != "tool_use" and not ev.get("blob") and len(text) > 500 and at >= 0:
+                    # Long message: show the part around the match, not all of it.
+                    a, b = max(0, at - 200), min(len(text), at + len(needle) + 250)
+                    snippet = ("…" if a else "") + text[a:b] + ("…" if b < len(text) else "")
+                    hits.append(f"[{s}:{ev['i']}] {ev['kind']}: {snippet}")
+                else:
+                    hits.append(render(s, ev, preview=200))
+        if not hits:
+            hint = "" if search_outputs else " Try search_outputs=true to also search stored tool output."
+            return f"No matches for '{query}'.{hint}"
+        cap = max(1, min(count, 100))
+        extra = f"\n({len(hits) - cap} more matches; narrow the query or raise count.)" if len(hits) > cap else ""
+        return "\n".join(hits[:cap]) + extra
+
+    def expand(self, blob_id: str, offset: int = 0, max_chars: int = 20000) -> str:
+        self.store.ensure(create=False)
+        text = self.store.blob_get(blob_id)
+        part = text[offset : offset + max_chars]
+        if offset + max_chars < len(text):
+            part += f"\n… ({len(text) - offset - max_chars} more chars; call again with offset={offset + max_chars})"
+        return part
+
+    # -- knowledge cache ----------------------------------------------------
+    def _hash(self, path: str) -> str:
+        if not (self.repo.top / path).is_file():
+            return "missing"
+        return git(self.repo.top, "hash-object", "--", path, check=False).stdout.strip() or "missing"
+
+    def _knowledge_entries(self) -> list[dict]:
+        out = []
+        for p in sorted((self.store.wt / "knowledge").glob("*.json")):
+            try:
+                out.append(json.loads(p.read_text()))
+            except ValueError:
+                pass
+        return out
+
+    def knowledge_put(self, question: str, finding: str, files: list[str]) -> str:
+        self._load()
+        rel = []
+        for f in files or []:
+            p = Path(f)
+            if p.is_absolute():
+                try:
+                    p = p.resolve().relative_to(self.repo.top.resolve())
+                except ValueError:
+                    continue
+            rel.append(str(p))
+        entry = {
+            "id": hashlib.sha1(question.strip().lower().encode()).hexdigest()[:10],
+            "question": question.strip(), "finding": finding.strip(),
+            "files": {f: self._hash(f) for f in rel}, "by": self.me, "ts": now_iso(), "code_sha": self.repo.head(),
+        }
+        kdir = self.store.wt / "knowledge"
+        kdir.mkdir(exist_ok=True)
+        from .scrub import scrub
+
+        (kdir / f"{entry['id']}.json").write_text(scrub(json.dumps(entry, indent=2, ensure_ascii=False)) + "\n")
+        self.store.commit(f"relay: knowledge '{question[:50]}'")
+        return f"Cached. It stays valid until one of these {len(rel)} file(s) changes."
+
+    def knowledge_get(self, query: str = "") -> str:
+        self._load()
+        entries = self._knowledge_entries()
+        if not entries:
+            return "No cached findings yet."
+        words = [w for w in query.lower().split() if len(w) > 2]
+        if words:
+            scored = []
+            for e in entries:
+                hay = (e["question"] + " " + e["finding"]).lower()
+                score = sum(w in hay for w in words)
+                if score:
+                    scored.append((score, e))
+            entries = [e for _, e in sorted(scored, key=lambda x: -x[0])[:5]]
+            if not entries:
+                return f"No cached finding matches '{query}'. Explore, then save what you learn with knowledge_put."
+        else:
+            return "Cached findings:\n" + "\n".join(f"- {e['question']}" for e in entries)
+        out = []
+        for e in entries:
+            changed = [f for f, h in e.get("files", {}).items() if self._hash(f) != h]
+            status = "FRESH" if not changed else "STALE (changed since: " + ", ".join(changed) + ") — verify before relying on it"
+            out.append(f"## {e['question']}\n{status} · by @{e['by']} at {e['ts']}\n{e['finding']}")
+        return "\n\n".join(out)
+
+    # -- status -------------------------------------------------------------
+    def status(self) -> str:
+        state = self._load()
+        driver = f"@{state['driver']} (since {state.get('driver_since')})" if state.get("driver") else "nobody"
+        if not state.get("driver") and state.get("next"):
+            driver += f" — handed to @{state['next']}"
+        out = [
+            f"Relay on `{state['branch']}`: {state['goal']}",
+            f"Driver: {driver} · stretch {state['stretch']} · you are @{self.me}",
+            f"Thread: {self._thread(state).describe()}",
+            "People:",
+        ]
+        live, _ = self.spent() if state.get("driver") == self.me else (None, None)
+        for login, p in state["people"].items():
+            spent = live if (login == self.me and live is not None) else p.get("spent")
+            budget = p.get("budget")
+            pct = f" ({spent / budget:.0%})" if budget and spent is not None else ""
+            out.append(f"  @{login}: spent {fmt(spent or 0)} of {fmt(budget) if budget else 'no budget'} units{pct}")
+        for c in state["checkpoints"][-5:]:
+            out.append(f"  checkpoint {c['n']} [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}")
+        stats = state.get("stats", {})
+        if stats.get("raw_chars"):
+            out.append(
+                f"Log: {stats['events']} events, ≈{fmt(stats['raw_chars'] / 4)} tokens raw, "
+                f"≈{fmt(stats['stored_chars'] / 4)} inline after stubbing."
+            )
+        th = self._thread(state)
+        if isinstance(th, LocalThread):
+            rows = th._rows()[-6:]
+            if rows:
+                out.append("Recent thread:")
+                out += [f"  @{r['author']}{' (agent)' if r.get('bot') else ''}: {' '.join(r['body'].split())[:200]}" for r in rows]
+        return "\n".join(out)
+
+    def say(self, message: str) -> str:
+        """A human message into the local thread (CLI only)."""
+        state = self._load()
+        th = self._thread(state)
+        if not isinstance(th, LocalThread):
+            return f"This relay uses {th.describe()}: reply there instead."
+        th.say(message, self.me)
+        err = self.store.commit(f"relay: message from {self.me}", push=True)
+        return "Sent." if not err else f"Saved locally but not pushed: {err}"

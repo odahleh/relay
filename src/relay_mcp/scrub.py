@@ -1,0 +1,38 @@
+"""Best-effort secret redaction before anything is written to the shared log.
+
+This is a safety net, not a guarantee: the log branch is pushed to the same
+remote as the code, so treat it with the same care as the repository itself.
+"""
+
+from __future__ import annotations
+
+import re
+
+_PATTERNS = [
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
+    ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b")),
+    ("api-key", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b")),
+    ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}\b")),
+    ("google-key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
+    ("bearer", re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{20,}=*")),
+    ("url-credentials", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@")),
+    (
+        "assignment",
+        re.compile(
+            r"(?im)^(\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)(['\"]?)[^\s'\"]{8,}\2"
+        ),
+    ),
+]
+
+
+def scrub(text: str) -> str:
+    if not text:
+        return text
+    for name, pat in _PATTERNS:
+        if name in ("bearer", "url-credentials", "assignment"):
+            text = pat.sub(lambda m, n=name: f"{m.group(1)}{' ' if n == 'bearer' else ':' if n == 'url-credentials' else ''}[REDACTED:{n}]{'@' if n == 'url-credentials' else ''}", text)
+        else:
+            text = pat.sub(f"[REDACTED:{name}]", text)
+    return text

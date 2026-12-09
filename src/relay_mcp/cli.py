@@ -1,0 +1,138 @@
+"""Command line: `relay` with no arguments runs the MCP server."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from . import __version__
+from .gitutil import RelayError
+
+
+def _measure(path: str | None) -> str:
+    """How much of a transcript is bulky output that relay would store out of line?"""
+    from .store import INPUT_STUB_AT, PREVIEW, RESULT_STUB_AT, TEXT_STUB_AT
+    from .transcript import config_dir, normalize, read_new, usage_since
+
+    if path:
+        target = Path(path)
+    else:
+        files = sorted((config_dir() / "projects").glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
+        if not files:
+            return "No Claude Code transcripts found."
+        target = files[-1]
+    lines, _ = read_new(target, 0)
+    by_kind: dict[str, int] = {}
+    inline = 0
+    for line in lines:
+        for ev in normalize(line):
+            if ev["kind"] == "tool_use":
+                strings = _strings(ev.get("input"))
+                size = sum(len(s) for s in strings) + 40
+                kept = sum(len(s) if len(s) <= INPUT_STUB_AT else 160 for s in strings) + 40
+            else:
+                size = len(ev.get("text", ""))
+                limit = RESULT_STUB_AT if ev["kind"] == "tool_result" else TEXT_STUB_AT
+                kept = size if size <= limit else PREVIEW + 60
+            by_kind[ev["kind"]] = by_kind.get(ev["kind"], 0) + size
+            inline += kept
+    total = sum(by_kind.values())
+    if not total:
+        return f"{target}: no conversation events found."
+    usage = usage_since([target], None)
+    out = [f"{target}", f"Conversation content: ≈{total // 4:,} tokens"]
+    for kind, size in sorted(by_kind.items(), key=lambda kv: -kv[1]):
+        out.append(f"  {kind:<12} {size / total:6.1%}  ≈{size // 4:,} tokens")
+    out.append(f"Kept inline after stubbing: ≈{inline // 4:,} tokens ({1 - inline / total:.0%} smaller)")
+    out.append(
+        f"Model usage: {usage['calls']} calls · input {usage['input']:,} · cache write {usage['cache_write']:,} · "
+        f"cache read {usage['cache_read']:,} · output {usage['output']:,} = {usage['units']:,} units"
+    )
+    return "\n".join(out)
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def _hook() -> int:
+    """Claude Code hook: remember this session's transcript and nudge on budget.
+
+    Reads the hook JSON on stdin. Prints nothing unless the driver has crossed a
+    budget threshold since the last nudge. Never fails the tool call.
+    """
+    try:
+        data = json.load(sys.stdin)
+        from .core import WARN_AT, Relay
+
+        relay = Relay(data.get("cwd"))
+        lb = relay._lb()
+        if not lb.get("started_at"):
+            return 0
+        if data.get("transcript_path") and lb.get("transcript") != data["transcript_path"]:
+            lb["transcript"] = data["transcript_path"]
+            relay._save_local()
+        if time.time() - lb.get("hook_checked", 0) < 45:
+            return 0
+        lb["hook_checked"] = time.time()
+        state = relay.store.load()
+        if not state or state.get("driver") != relay.me:
+            relay._save_local()
+            return 0
+        line, frac = relay.budget_status(state)
+        level = 0 if frac is None else 2 if frac >= 1 else 1 if frac >= WARN_AT else 0
+        if level > lb.get("announced", 0):
+            lb["announced"] = level
+            event = data.get("hook_event_name") or "PostToolUse"
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": f"[relay] {line}"}}))
+        relay._save_local()
+    except Exception:
+        pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="relay", description="One agent, many budgets.")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("mcp", help="run the MCP server over stdio (default)")
+    sub.add_parser("status", help="show the relay on the current branch")
+    say = sub.add_parser("say", help="send a message to the agent (local thread)")
+    say.add_argument("message")
+    measure = sub.add_parser("measure", help="how much of a session transcript is bulky output")
+    measure.add_argument("transcript", nargs="?")
+    sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
+    args = parser.parse_args(argv)
+
+    if args.cmd in (None, "mcp"):
+        from .server import main as serve
+
+        serve()
+        return 0
+    if args.cmd == "hook":
+        return _hook()
+    try:
+        if args.cmd == "measure":
+            print(_measure(args.transcript))
+            return 0
+        from .core import Relay
+
+        relay = Relay()
+        print(relay.status() if args.cmd == "status" else relay.say(args.message))
+        return 0
+    except RelayError as e:
+        print(f"relay: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

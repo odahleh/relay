@@ -1,0 +1,283 @@
+"""Where relay state lives.
+
+Everything shared is kept on a dedicated git branch, ``relay-log/<feature-branch>``,
+checked out in a hidden worktree under ``.git/relay/``. The feature branch and its
+pull request stay free of relay files; git is the only sync layer.
+
+Layout of the log branch::
+
+    state.json                  goal, driver, budgets, checkpoints, handoffs
+    segments/0001-alice.jsonl   one file per stretch: the session trail, stubbed
+    blobs/ab/abcdef….txt        bulky output, content-addressed, loaded on demand
+    knowledge/<id>.json         cached findings, keyed to file hashes
+    thread.jsonl                messages, when no external thread is used
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+from .gitutil import RelayError, git, run
+from .scrub import scrub
+
+RESULT_STUB_AT = 1500  # tool output longer than this is moved to a blob
+TEXT_STUB_AT = 8000  # messages are kept inline much longer: they are the reasoning trail
+INPUT_STUB_AT = 800  # long strings inside tool inputs (file bodies, patches)
+PREVIEW = 300
+
+
+class Repo:
+    def __init__(self, cwd: str | os.PathLike | None = None):
+        candidates = [cwd] if cwd else [
+            os.environ.get("RELAY_REPO"),
+            os.getcwd(),
+            os.environ.get("CLAUDE_PROJECT_DIR"),
+        ]
+        top = None
+        for c in candidates:
+            if not c or not os.path.isdir(c):
+                continue
+            p = git(c, "rev-parse", "--show-toplevel", check=False)
+            if p.returncode == 0:
+                top = Path(p.stdout.strip())
+                break
+        if top is None:
+            raise RelayError(
+                "Not inside a git repository. Start your agent inside the project, "
+                "or pass repo_path to relay_start / relay_pickup."
+            )
+        self.top = top
+        common = git(top, "rev-parse", "--git-common-dir").stdout.strip()
+        self.common = (top / common).resolve()
+        self.branch = git(top, "branch", "--show-current").stdout.strip()
+        self.has_remote = git(top, "remote", "get-url", "origin", check=False).returncode == 0
+        self.relay_dir = self.common / "relay"
+        self.local_path = self.relay_dir / "local.json"
+
+    # -- machine-local state (never shared) ---------------------------------
+    def local(self) -> dict:
+        try:
+            return json.loads(self.local_path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def save_local(self, data: dict) -> None:
+        self.relay_dir.mkdir(parents=True, exist_ok=True)
+        self.local_path.write_text(json.dumps(data, indent=2))
+
+    def me(self) -> str:
+        if os.environ.get("RELAY_USER"):
+            return os.environ["RELAY_USER"]
+        loc = self.local()
+        if loc.get("me"):
+            return loc["me"]
+        name = ""
+        p = run(["gh", "api", "user", "--jq", ".login"], self.top, check=False) if _has("gh") else None
+        if p is not None and p.returncode == 0:
+            name = p.stdout.strip()
+        if not name:
+            name = git(self.top, "config", "user.name", check=False).stdout.strip()
+        name = re.sub(r"[^A-Za-z0-9_.\-]+", "-", name).strip("-") or os.environ.get("USER", "someone")
+        loc["me"] = name
+        self.save_local(loc)
+        return name
+
+    # -- code branch --------------------------------------------------------
+    def is_default_branch(self) -> bool:
+        p = git(self.top, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+        if p.returncode == 0:
+            return self.branch == p.stdout.strip().split("/", 1)[-1]
+        return self.branch in ("main", "master")
+
+    def dirty(self) -> bool:
+        return bool(git(self.top, "status", "--porcelain").stdout.strip())
+
+    def head(self) -> str:
+        p = git(self.top, "rev-parse", "HEAD", check=False)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _has(tool: str) -> bool:
+    from shutil import which
+
+    return which(tool) is not None
+
+
+class Store:
+    def __init__(self, repo: Repo):
+        self.repo = repo
+        self.lb = f"relay-log/{repo.branch}"
+        self.wt = repo.relay_dir / "wt" / re.sub(r"[^A-Za-z0-9_.\-]+", "__", repo.branch)
+        self._remote_ref = f"refs/remotes/origin/{self.lb}"
+
+    # -- worktree -----------------------------------------------------------
+    def ensure(self, create: bool = False) -> None:
+        r = self.repo
+        if (self.wt / ".git").exists():
+            return
+        git(r.top, "worktree", "prune", check=False)
+        if r.has_remote:
+            git(r.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        has_local = git(r.top, "show-ref", "--verify", "-q", f"refs/heads/{self.lb}", check=False).returncode == 0
+        has_remote = git(r.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
+        self.wt.parent.mkdir(parents=True, exist_ok=True)
+        if has_local:
+            git(r.top, "worktree", "add", "-q", self.wt, self.lb)
+        elif has_remote:
+            git(r.top, "worktree", "add", "-q", "-b", self.lb, self.wt, f"origin/{self.lb}")
+        elif create:
+            git(r.top, "worktree", "add", "-q", "--detach", self.wt)
+            git(self.wt, "checkout", "-q", "--orphan", self.lb)
+            git(self.wt, "rm", "-rf", "-q", "--ignore-unmatch", ".")
+            git(self.wt, "clean", "-fdxq")
+        else:
+            raise RelayError(
+                f"No relay found for branch `{r.branch}`. Check out the branch the relay "
+                "was started on (and `git fetch`), or call relay_start to begin one."
+            )
+
+    def sync(self) -> None:
+        """Bring in the other side's log commits."""
+        if not self.repo.has_remote:
+            return
+        p = git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        if p.returncode != 0:
+            return  # not pushed yet, or offline
+        p = git(self.wt, "rebase", "-q", "--autostash", self._remote_ref, check=False)
+        if p.returncode != 0:
+            git(self.wt, "rebase", "--abort", check=False)
+            raise RelayError(
+                "The relay log changed on the remote in a way that conflicts with local "
+                "changes (two people driving at once?). Resolve in " + str(self.wt)
+            )
+
+    def commit(self, message: str, push: bool = False) -> str | None:
+        """Commit the log. Returns an error string if a requested push failed."""
+        git(self.wt, "add", "-A")
+        if git(self.wt, "diff", "--cached", "--quiet", check=False).returncode != 0:
+            git(self.wt, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message)
+        if not push or not self.repo.has_remote:
+            return None
+        ref = f"{self.lb}:{self.lb}"
+        p = git(self.wt, "push", "-q", "origin", ref, check=False)
+        if p.returncode != 0:
+            self.sync()
+            p = git(self.wt, "push", "-q", "origin", ref, check=False)
+        return None if p.returncode == 0 else (p.stderr.strip()[:300] or "push failed")
+
+    # -- state --------------------------------------------------------------
+    def load(self) -> dict | None:
+        try:
+            return json.loads((self.wt / "state.json").read_text())
+        except (OSError, ValueError):
+            return None
+
+    def save(self, state: dict) -> None:
+        (self.wt / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+
+    # -- blobs --------------------------------------------------------------
+    def blob_put(self, text: str) -> str:
+        bid = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+        path = self.wt / "blobs" / bid[:2] / f"{bid}.txt"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return bid
+
+    def blob_get(self, bid: str) -> str:
+        bid = re.sub(r"[^0-9a-f]", "", bid.lower())
+        if len(bid) < 6:
+            raise RelayError("Give the blob id shown in the log, e.g. relay_expand('ab12cd34ef567890').")
+        matches = list((self.wt / "blobs" / bid[:2]).glob(f"{bid}*.txt"))
+        if len(matches) != 1:
+            raise RelayError(f"No stored output with id {bid}.")
+        return matches[0].read_text()
+
+    # -- trail --------------------------------------------------------------
+    def _stub_value(self, value):
+        if isinstance(value, str):
+            if len(value) > INPUT_STUB_AT:
+                bid = self.blob_put(value)
+                return f"[{len(value)} chars stored, relay_expand('{bid}')] {value[:120]}…"
+            return value
+        if isinstance(value, dict):
+            return {k: self._stub_value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._stub_value(v) for v in value]
+        return value
+
+    def append_events(self, stretch: int, login: str, events: list[dict]) -> tuple[int, int, int]:
+        """Scrub, stub and append events. Returns (count, raw_chars, stored_chars)."""
+        if not events:
+            return 0, 0, 0
+        seg = self.wt / "segments" / f"{stretch:04d}-{login}.jsonl"
+        seg.parent.mkdir(parents=True, exist_ok=True)
+        index = sum(1 for _ in seg.open()) if seg.exists() else 0
+        raw = stored = 0
+        with seg.open("a") as f:
+            for ev in events:
+                out = {"i": index, "ts": ev.get("ts", ""), "kind": ev["kind"]}
+                if ev["kind"] == "tool_use":
+                    raw_input = scrub(json.dumps(ev.get("input", {}), ensure_ascii=False))
+                    raw += len(raw_input)
+                    out["tool"] = ev.get("tool", "")
+                    out["id"] = ev.get("id", "")
+                    try:
+                        out["input"] = self._stub_value(json.loads(raw_input))
+                    except ValueError:
+                        out["input"] = self._stub_value(raw_input)
+                else:
+                    text = scrub(ev.get("text", ""))
+                    raw += len(text)
+                    limit = RESULT_STUB_AT if ev["kind"] == "tool_result" else TEXT_STUB_AT
+                    if ev["kind"] == "tool_result":
+                        out["id"] = ev.get("id", "")
+                    if len(text) > limit:
+                        out["text"] = text[:PREVIEW]
+                        out["blob"] = self.blob_put(text)
+                        out["chars"] = len(text)
+                    else:
+                        out["text"] = text
+                line = json.dumps(out, ensure_ascii=False)
+                stored += len(line)
+                f.write(line + "\n")
+                index += 1
+        return len(events), raw, stored
+
+    def segments(self) -> list[Path]:
+        return sorted((self.wt / "segments").glob("*.jsonl"))
+
+    def iter_events(self, stretch: int | None = None):
+        """Yield (stretch_number, login, event) in order."""
+        for seg in self.segments():
+            num, _, login = seg.stem.partition("-")
+            if stretch is not None and int(num) != stretch:
+                continue
+            with seg.open() as f:
+                for line in f:
+                    try:
+                        yield int(num), login, json.loads(line)
+                    except ValueError:
+                        continue
+
+
+def render(stretch: int, ev: dict, preview: int = PREVIEW) -> str:
+    """One event as a compact line an agent can read and refer back to."""
+    ref = f"[{stretch}:{ev['i']}]"
+    kind = ev["kind"]
+    if kind == "tool_use":
+        body = json.dumps(ev.get("input", {}), ensure_ascii=False)
+        if len(body) > 600:
+            body = body[:600] + "…"
+        return f"{ref} tool_use {ev.get('tool', '')} {body}"
+    text = ev.get("text", "")
+    if ev.get("blob"):
+        head = text[:preview].replace("\n", " ⏎ ")
+        return f"{ref} {kind} ({ev['chars']} chars, relay_expand('{ev['blob']}')) {head}…"
+    if kind == "tool_result":
+        return f"{ref} tool_result {text}"
+    return f"{ref} {kind}: {text}"
