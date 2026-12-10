@@ -60,7 +60,7 @@ def world(tmp_path, monkeypatch):
     for k, v in {
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
-        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"), "RELAY_HOME": str(tmp_path / "relay-home"),
     }.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
@@ -272,5 +272,6 @@ def test_mcp_server_speaks_the_protocol(world):
     instructions, tools, started, status = anyio.run(go)
     assert "relay_checkpoint" in instructions and len(instructions) < 4096
     assert {"relay_start", "relay_pickup", "relay_checkpoint", "relay_handoff", "relay_post", "relay_inbox",
-            "relay_history", "relay_expand", "relay_status", "knowledge_get", "knowledge_put"} <= tools
+            "relay_history", "relay_expand", "relay_status", "knowledge_get", "knowledge_put",
+            "relay_finish", "relay_park"} <= tools
     assert "Relay started" in started and "via mcp" in status

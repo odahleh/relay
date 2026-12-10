@@ -83,20 +83,38 @@ class Relay:
         return lb.get("base_spent", 0) + usage["units"], usage
 
     def budget_status(self, state: dict) -> tuple[str, float | None]:
-        """A line for the agent, and the fraction of my budget used (if known)."""
-        spent, _ = self.spent()
-        budget = state["people"].get(self.me, {}).get("budget")
+        """A line for the agent, and how far through the turn / budget I am (if known)."""
+        spent, usage = self.spent()
         if spent is None:
             return "Budget: not tracked (no session transcript found for this agent).", None
-        if not budget:
-            return f"Spent so far: {fmt(spent)} units (no budget set).", None
-        frac = spent / budget
-        line = f"Budget: {frac:.0%} used ({fmt(spent)} of {fmt(budget)} units)."
-        if frac >= 1:
-            line += " OVER BUDGET: call relay_handoff now."
-        elif frac >= WARN_AT:
-            line += " NEARLY SPENT: finish the step you are on, then call relay_handoff."
-        return line, frac
+        parts: list[str] = []
+        frac = None
+        quantum = state.get("quantum")
+        if quantum:
+            frac = usage["units"] / quantum
+            line = f"Turn: {frac:.0%} of the quantum ({fmt(usage['units'])} of {fmt(quantum)} units)."
+            if frac >= 1:
+                line += " QUANTUM REACHED: call relay_handoff now so the next person's agent takes over."
+            parts.append(line)
+        budget = state["people"].get(self.me, {}).get("budget")
+        if budget:
+            bfrac = spent / budget
+            line = f"Budget: {bfrac:.0%} used ({fmt(spent)} of {fmt(budget)} units)."
+            if bfrac >= 1:
+                line += " OVER BUDGET: call relay_handoff now."
+            elif bfrac >= WARN_AT:
+                line += " NEARLY SPENT: finish the step you are on, then call relay_handoff."
+            parts.append(line)
+            frac = max(frac or 0, bfrac)
+        elif not quantum:
+            parts.append(f"Spent so far: {fmt(spent)} units (no budget set).")
+        return " ".join(parts), frac
+
+    def _next_in_rotation(self, state: dict) -> str | None:
+        rot = state.get("rotation") or []
+        if len(rot) < 2:
+            return None
+        return rot[(rot.index(self.me) + 1) % len(rot)] if self.me in rot else rot[0]
 
     # -- thread -------------------------------------------------------------
     def _thread(self, state: dict):
@@ -130,6 +148,17 @@ class Relay:
         if ignored:
             lines.append(f"  ({ignored} comment(s) from people who are not relay members were ignored.)")
         return "\n".join(lines)
+
+    def has_unread(self) -> bool:
+        """Are there teammate messages the driver has not seen? Does not consume them."""
+        state = self._load()
+        try:
+            msgs, _, _ = self._thread(state).unread(
+                state.get("inbox_cursor", 0), set(state.get("members", [])) | set(state["people"])
+            )
+        except RelayError:
+            return False
+        return bool(msgs)
 
     # -- trail --------------------------------------------------------------
     def _ingest(self, state: dict) -> int:
@@ -173,7 +202,7 @@ class Relay:
         return state
 
     # -- operations ---------------------------------------------------------
-    def start(self, goal, budget_units=None, thread="local", teammates=None, include_prior_session=False) -> str:
+    def start(self, goal, budget_units=None, thread="local", teammates=None, include_prior_session=False, quantum_units=None) -> str:
         r = self.repo
         if not r.branch:
             raise RelayError("HEAD is detached. Check out a feature branch first.")
@@ -187,12 +216,18 @@ class Relay:
         self.store.sync()
         if self.store.load():
             raise RelayError("A relay already exists on this branch. Use relay_pickup to join it, or relay_status to look.")
-        members = sorted({self.me, *[t.strip().lstrip("@") for t in (teammates or []) if t.strip()]})
+        others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
+        rotation = [self.me, *dict.fromkeys(others)]
+        if quantum_units and len(rotation) < 2:
+            raise RelayError("Round robin needs at least one teammate: pass their login(s) in teammates.")
+        members = sorted(rotation)
         state = {
             "version": 1, "goal": goal, "branch": r.branch, "created_at": now_iso(),
             "driver": self.me, "driver_since": now_iso(), "stretch": 1, "next": None,
             "people": {self.me: {"budget": budget_units, "spent": 0}},
             "members": members, "thread": {"kind": "local"},
+            "mode": "round_robin" if quantum_units else "manual", "quantum": quantum_units or None,
+            "rotation": rotation, "status": "active", "handoff_at": None,
             "checkpoints": [], "handoffs": [], "inbox_cursor": 0,
             "stats": {"events": 0, "raw_chars": 0, "stored_chars": 0},
         }
@@ -218,6 +253,10 @@ class Relay:
             warnings.append(f"Log not pushed yet ({err}); it will be retried at the next checkpoint.")
         out = [
             f"Relay started on `{r.branch}`. You (@{self.me}) are driving, stretch 1.",
+            *(
+                [f"Round robin: each turn is {fmt(quantum_units)} units, order " + " → ".join("@" + x for x in rotation) + "."]
+                if quantum_units else []
+            ),
             f"Thread: {self._thread(state).describe()}",
             self.budget_status(state)[0],
             "Now: work on the goal. Call relay_checkpoint after each meaningful step; "
@@ -234,6 +273,8 @@ class Relay:
                 f"@{driver} is driving this relay (since {state.get('driver_since', '?')}). "
                 "Ask them to hand off. If they are unreachable, call relay_pickup with force=true."
             )
+        if state.get("status") == "done" and not force:
+            raise RelayError("This relay is finished. Nothing to pick up (force=true reopens it).")
         warnings: list[str] = []
         if r.has_remote:
             if r.dirty():
@@ -255,9 +296,11 @@ class Relay:
         if not resuming:
             if driver != self.me:
                 state["stretch"] += 1
-            state.update(driver=self.me, driver_since=now_iso(), next=None)
+            state.update(driver=self.me, driver_since=now_iso(), next=None, status="active")
             if self.me not in state["members"]:
                 state["members"].append(self.me)
+            if state.get("rotation") is not None and self.me not in state["rotation"]:
+                state["rotation"].append(self.me)
             self._open_stretch(state)
             verb = "took over from @" + driver if driver and driver != self.me else "picked up the relay"
             self._post(state, f"**@{self.me} {verb}** (stretch {state['stretch']}).", warnings)
@@ -326,7 +369,9 @@ class Relay:
         r = self.repo
         if commit_code and r.dirty():
             git(r.top, "add", "-A")
-            p = git(r.top, "commit", "-q", "-m", f"relay: {summary}", check=False)
+            subject = " ".join(summary.split())
+            subject = subject if len(subject) <= 90 else subject[:89] + "…"
+            p = git(r.top, "commit", "-q", "-m", f"relay: {subject}", check=False)
             if p.returncode != 0:
                 warnings.append(f"Code was NOT committed (a commit hook may have failed): {(p.stderr or p.stdout).strip()[:300]}")
         code_sha = r.head()
@@ -366,39 +411,68 @@ class Relay:
             out.append(inbox)
         return "\n".join(out + [f"Warning: {w}" for w in warnings])
 
-    def handoff(self, notes: str, next_person: str | None = None, summary: str = "Handoff") -> str:
-        state = self._load()
-        self._require_driver(state)
+    def _release(self, state: dict, kind: str, notes: str, nxt: str | None, summary: str) -> str:
+        """Checkpoint and give up the driver seat. kind: handoff | park | finish."""
         warnings: list[str] = []
         cp = self._checkpoint(state, summary, notes, True, warnings)
-        nxt = (next_person or "").strip().lstrip("@") or None
+        budget_line, _ = self.budget_status(state)
         if nxt and nxt not in state["members"]:
             state["members"].append(nxt)
-        state["handoffs"].append({"from": self.me, "to": nxt, "ts": now_iso(), "notes": notes, "checkpoint": cp["n"]})
-        state.update(driver=None, driver_since=None, next=nxt)
-        budget_line, _ = self.budget_status(state)
-        who = f"@{nxt}" if nxt else "whoever is next"
-        self._post(
-            state,
-            f"**Handoff** from @{self.me} to {who} · `{cp['code_sha'][:7]}`\n\n{notes}\n\n"
-            f"To continue: check out `{state['branch']}` and tell your agent to pick up the relay.",
-            warnings,
-        )
-        self._inbox(state, warnings)
+        sha = cp["code_sha"][:7]
+        auto = state.get("mode") == "round_robin"
+        if kind == "finish":
+            state["status"] = "done"
+            body = f"**Finished** by @{self.me} · `{sha}`\n\n{notes}"
+            result = f"Relay finished at checkpoint {cp['n']} (code {sha})."
+        elif kind == "park":
+            state["status"] = "parked"
+            body = (
+                f"**Waiting on a human** · @{self.me}'s agent · `{sha}`\n\n{notes}\n\n"
+                "Reply in this thread; the relay continues when someone answers."
+            )
+            result = f"Parked at checkpoint {cp['n']} (code {sha}). The relay resumes when a teammate replies in the thread."
+        else:
+            who = f"@{nxt}" if nxt else "whoever is next"
+            how = (
+                f"{who}'s listener picks this up automatically if it is running (`relay listen`)."
+                if auto else f"To continue: check out `{state['branch']}` and tell your agent to pick up the relay."
+            )
+            body = f"**Handoff** from @{self.me} to {who} · `{sha}`\n\n{notes}\n\n{how}"
+            result = f"Handed off at checkpoint {cp['n']} (code {sha}). {who} is next."
+        state["handoffs"].append({"from": self.me, "to": nxt, "ts": now_iso(), "notes": notes, "checkpoint": cp["n"], "kind": kind})
+        state.update(driver=None, driver_since=None, next=nxt, handoff_at=now_iso())
+        self._post(state, body, warnings)
+        if kind != "park":
+            self._inbox(state, warnings)  # a parked relay wakes on new messages, so leave them unread
         self.store.save(state)
-        err = self.store.commit(f"relay: handoff from {self.me}", push=True)
-        lb = self._lb()
-        lb.pop("started_at", None)
+        err = self.store.commit(f"relay: {kind} by {self.me}", push=True)
+        self._lb().pop("started_at", None)
         self._save_local()
         problems = list(warnings)
         if err:
             problems.append(f"The relay log was NOT pushed ({err}).")
-        out = [f"Handed off at checkpoint {cp['n']} (code {cp['code_sha'][:7]}). {who} can now pick up.", budget_line]
+        out = [result, budget_line]
         if problems:
-            out.append("HANDOFF INCOMPLETE — the next person may not see your work until this is fixed:")
+            out.append("NOT FULLY SAVED — teammates may not see your work until this is fixed:")
             out += [f"- {p}" for p in problems]
-        out.append("You are no longer driving. Stop working on this task and tell your user the relay was handed off.")
+        out.append("You are no longer driving. Stop working on this task now.")
         return "\n".join(out)
+
+    def handoff(self, notes: str, next_person: str | None = None, summary: str = "Handoff") -> str:
+        state = self._load()
+        self._require_driver(state)
+        nxt = (next_person or "").strip().lstrip("@") or self._next_in_rotation(state)
+        return self._release(state, "handoff", notes, nxt, summary)
+
+    def finish(self, summary: str) -> str:
+        state = self._load()
+        self._require_driver(state)
+        return self._release(state, "finish", summary, None, "Finished: " + summary[:80])
+
+    def park(self, question: str) -> str:
+        state = self._load()
+        self._require_driver(state)
+        return self._release(state, "park", question, self.me, "Parked: waiting on a human")
 
     def post(self, message: str) -> str:
         state = self._load()
@@ -543,6 +617,11 @@ class Relay:
         out = [
             f"Relay on `{state['branch']}`: {state['goal']}",
             f"Driver: {driver} · stretch {state['stretch']} · you are @{self.me}",
+            *([f"State: {state['status']}"] if state.get("status", "active") != "active" else []),
+            *(
+                [f"Round robin: {fmt(state['quantum'])} units per turn, order " + " → ".join("@" + x for x in state.get("rotation", []))]
+                if state.get("quantum") else []
+            ),
             f"Thread: {self._thread(state).describe()}",
             "People:",
         ]

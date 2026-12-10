@@ -111,6 +111,13 @@ def main(argv: list[str] | None = None) -> int:
     measure = sub.add_parser("measure", help="how much of a session transcript is bulky output")
     measure.add_argument("transcript", nargs="?")
     sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
+    ls = sub.add_parser("listen", help="pick up relays automatically when it is your turn")
+    ls.add_argument("--once", action="store_true", help="check once and exit")
+    ls.add_argument("--interval", type=int, default=30, help="seconds between checks (default 30)")
+    ls.add_argument("--grace", type=int, default=600, help="seconds before stepping in for someone who has not picked up (default 600)")
+    ls.add_argument("--timeout", type=int, default=7200, help="longest a single unattended run may last, in seconds")
+    ls.add_argument("--permission-mode", default="acceptEdits", help="Claude Code permission mode for unattended runs")
+    ls.add_argument("--claude-args", default="", help="extra arguments passed to `claude`, as one quoted string")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "mcp"):
@@ -120,6 +127,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "hook":
         return _hook()
+    if args.cmd == "listen":
+        import shlex
+
+        from .listen import Options, listen
+
+        opts = Options(args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.claude_args))
+        try:
+            return listen(opts, once=args.once)
+        except RelayError as e:
+            print(f"relay: {e}", file=sys.stderr)
+            return 1
     try:
         if args.cmd == "measure":
             print(_measure(args.transcript))

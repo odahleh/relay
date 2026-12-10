@@ -33,7 +33,7 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
     if explicit:
         return Path(explicit) if os.path.exists(explicit) else None
     projects = config_dir() / "projects"
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    sid = os.environ.get("RELAY_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
     if sid:
         hits = list(projects.glob(f"*/{sid}.jsonl"))
         if hits:

@@ -40,6 +40,23 @@ An earlier idea was to store references to commits and regenerate output from gi
 
 `state.json` names one driver. `relay_pickup` refuses while someone else holds the seat, unless forced. `relay_checkpoint` and `relay_handoff` refuse for anyone but the driver.
 
+## Round robin
+
+`relay_start(quantum_units=…, teammates=[…])` fixes a rotation and a turn size. Every relay tool reports how far through the quantum the current turn is; once it is reached the agent is told to hand off, and `relay_handoff` picks the next person in the rotation. There is no hard cap and no fairness accounting beyond the rotation: a turn ends at the first checkpoint after the quantum.
+
+## Hands-free pickup
+
+`relay listen` polls the remote's `relay-log/*` branches. For each relay it asks one question: is this waiting for me?
+
+- The seat is open and I am `next`: yes.
+- The seat is open, someone else is `next`, and they have been silent for `grace × (my distance from them in the rotation)`: yes.
+- The relay is parked on me and a teammate has replied: yes.
+- I am the driver, and the turn was started by this listener but the agent exited: continue it (same session).
+
+Then it runs `claude -p` in the branch's checkout (or a dedicated worktree under `~/.relay/work/`), with the relay MCP server attached and a fixed session id so the transcript can be found. Agent sessions it did not start are never touched. If the relay looks the same after two runs, the listener parks it for a human instead of burning tokens.
+
+An agent ends a turn in one of three ways: `relay_handoff` (pass it on), `relay_finish` (done), `relay_park` (needs a human).
+
 ## Budget
 
 Usage comes from the transcript: every model call at or after the stretch started, including subagents, deduplicated by message id. It is collapsed into units (input ×1, cache write ×1.25, cache read ×0.1, output ×5). At 85% the agent is told to wrap up; at 100%, to hand off.
@@ -57,5 +74,6 @@ An adapter has two methods, `post` and `unread`. GitHub uses the `gh` CLI agains
 - Adapters for other harnesses (Codex, Cursor, Gemini CLI) and other threads (Slack, Linear).
 - Native session resume in the same harness, instead of a fresh session plus loaded context.
 - A shared provider-cache prefix for teams on one API organization.
-- An always-on listener so the next agent starts without a human saying go.
+- Using the weekly usage percentage Claude Code exposes to the status line as a safety floor ("skip me below 30% left"). It is too coarse to schedule by: it did not move off 0% across a 1.2M-unit session.
+- Running unattended turns in a sandbox or in the cloud instead of on each person's machine.
 - Measured savings per takeover, reported in the thread.
