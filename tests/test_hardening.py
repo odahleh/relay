@@ -26,6 +26,19 @@ def begin(world, **kw):
     sh(world.b, "git", "switch", "-q", "feature/x")  # start pushed the branch, so bob can check it out already
 
 
+def test_start_validates_input(world):
+    sh(world.a, "git", "switch", "-q", "-c", "feature/x")
+    for bad in ({"goal": " "}, {"goal": "g", "quantum_units": -5, "teammates": ["bob"]}, {"goal": "g", "budget_units": 0}):
+        with pytest.raises(RelayError):
+            world.as_("alice").start(**bad)
+    world.as_("alice").start("ok", teammates=["bob", "@bob", "", "alice"], quantum_units=10)
+    assert remote_state(world)["rotation"] == ["alice", "bob"]
+    with pytest.raises(RelayError, match="summary"):
+        world.as_("alice").checkpoint("  ")
+    with pytest.raises(RelayError, match="notes"):
+        world.as_("alice").handoff("")
+
+
 def test_losing_a_race_does_not_wedge_the_clone(world):
     begin(world)
     world.as_("alice").handoff("your go", "bob")
@@ -42,6 +55,16 @@ def test_losing_a_race_does_not_wedge_the_clone(world):
     assert "Driver: @alice" in world.as_("bob").status()  # works again straight away, and alice's pickup stands
     with pytest.raises(RelayError, match="@alice is driving"):
         world.as_("bob").pickup()
+
+
+def test_secrets_and_size_are_bounded_everywhere(world):
+    begin(world)
+    alice = world.as_("alice")
+    alice.checkpoint(f"used {TOKEN} here", notes=f"password is in {TOKEN}\n" + "x" * 50000)
+    alice.say(f"fyi {TOKEN}")
+    log = sh(world.remote, "git", "log", "-p", "--all")
+    assert TOKEN not in log and "[REDACTED:github-token]" in log
+    assert len(remote_state(world)["checkpoints"][0]["notes"]) < 7000
 
 
 def test_branch_names_do_not_collide():

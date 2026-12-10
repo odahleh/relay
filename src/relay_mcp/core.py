@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .gitutil import RelayError, git, now_iso, parse_ts
+from .scrub import scrub
 from .store import Repo, Store, render
 from .thread import GitHubThread, LocalThread, parse_thread_arg
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
@@ -26,6 +27,17 @@ def fmt(n: float | int | None) -> str:
     if n >= 1_000:
         return f"{n / 1_000:.0f}k"
     return f"{n:.0f}"
+
+
+MAX_SUMMARY, MAX_NOTES, MAX_SAY, MAX_GOAL = 500, 6000, 4000, 2000
+
+
+def clean(text: str | None, limit: int) -> str:
+    """What people and agents type goes to a shared remote: redact secrets and bound the size."""
+    text = scrub((text or "").strip())
+    if len(text) > limit:
+        text = text[:limit] + f"… [cut: {len(text)} characters, limit {limit}]"
+    return text
 
 
 class Relay:
@@ -224,6 +236,13 @@ class Relay:
                 f"`{r.branch}` is the default branch. A relay commits checkpoints to the current "
                 "branch, so create a feature branch first (git switch -c <name>) and call `start` again."
             )
+        goal = clean(goal, MAX_GOAL)
+        if not goal:
+            raise RelayError("Give the relay a goal: what is the task?")
+        if quantum_units is not None and quantum_units <= 0:
+            raise RelayError("quantum_units must be a positive number of units (or omit it for manual handoffs).")
+        if budget_units is not None and budget_units <= 0:
+            raise RelayError("budget_units must be a positive number of units (or omit it for no budget).")
         kind, number = parse_thread_arg(thread)
         self.store.ensure(create=True)
         self.store.sync()
@@ -412,6 +431,9 @@ class Relay:
     def checkpoint(self, summary: str, notes: str = "", commit_code: bool = True, findings: list[dict] | None = None) -> str:
         state = self._load()
         self._require_driver(state)
+        summary, notes = clean(summary, MAX_SUMMARY), clean(notes, MAX_NOTES)
+        if not summary:
+            raise RelayError("Give the checkpoint a one-line summary of what this step did.")
         warnings: list[str] = []
         for f in findings or []:
             if isinstance(f, dict) and f.get("question") and f.get("finding"):
@@ -435,6 +457,9 @@ class Relay:
     def _release(self, state: dict, kind: str, notes: str, nxt: str | None, summary: str) -> str:
         """Checkpoint and give up the driver seat. kind: handoff | park | finish."""
         warnings: list[str] = []
+        notes = clean(notes, MAX_NOTES)
+        if not notes:
+            raise RelayError("Give notes: the state of the task, a summary, or the question for a human.")
         cp = self._checkpoint(state, summary, notes, True, warnings)
         budget_line, _ = self.budget_status(state)
         if nxt and nxt not in state["members"]:
@@ -641,8 +666,6 @@ class Relay:
         }
         kdir = self.store.wt / "knowledge"
         kdir.mkdir(exist_ok=True)
-        from .scrub import scrub
-
         (kdir / f"{entry['id']}.json").write_text(scrub(json.dumps(entry, indent=2, ensure_ascii=False)) + "\n")
         self.store.commit(f"relay: knowledge '{question[:50]}'")
         return f"Cached. It stays valid until one of these {len(rel)} file(s) changes."
@@ -717,6 +740,9 @@ class Relay:
         th = self._thread(state)
         if not isinstance(th, LocalThread):
             return f"This relay uses {th.describe()}: reply there instead."
+        message = clean(message, MAX_SAY)
+        if not message:
+            raise RelayError("Nothing to send: the message is empty.")
         th.say(message, self.me)
         err = self.store.commit(f"relay: message from {self.me}", push=True)
         return "Sent." if not err else f"Saved locally but not pushed: {err}"
