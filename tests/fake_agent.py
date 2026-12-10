@@ -11,8 +11,18 @@ from relay_mcp.core import Relay
 plan = os.environ.get("FAKE_AGENT", "noop")
 if plan == "noop":
     sys.exit(0)
+if plan == "limit":  # the account has nothing left: the agent cannot even start
+    print("Claude usage limit reached. Your limit will reset at 3pm.")
+    sys.exit(1)
 wd = Path(os.environ["RELAY_REPO"])
-print(Relay(str(wd)).pickup())
+print(Relay(str(wd)).pickup(force="force=true" in os.environ.get("RELAY_PROMPT", "")))
+if plan == "limit-midturn":
+    (wd / "app.py").open("a").write("# half-done\n")
+    print("API Error: 429 rate_limit_error")
+    sys.exit(1)
+if plan == "die-midturn":  # the machine goes away without a word
+    (wd / "app.py").open("a").write("# lost work\n")
+    sys.exit(0)
 if plan == "work-handoff":
     with (wd / "app.py").open("a") as f:
         f.write(f"# turn by {os.environ['RELAY_USER']}\n")

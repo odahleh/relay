@@ -35,6 +35,13 @@ PICKUP_PROMPT = (
     "summary. If you cannot proceed without a human decision, call relay_park with the question. "
     "Always end by calling exactly one of relay_handoff, relay_finish or relay_park."
 )
+TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
+    "Call relay_pickup,",
+    "The previous driver went quiet mid-turn, so call relay_pickup with force=true; you continue "
+    "from their last checkpoint and anything they did after it is lost. Then",
+)
+# What an agent prints when the account has no usage left. Only checked on a failed run.
+LIMIT_RE = re.compile(r"usage limit|rate limit|hit your limit|limit reached|rate_limit_error|out of extra usage", re.I)
 RESUME_PROMPT = (
     "You stopped before handing off, and you are still driving this relay with no human watching. "
     "Call relay_status, then continue the task. End by calling exactly one of relay_handoff, "
@@ -52,6 +59,8 @@ class Options:
     permission_mode: str = "acceptEdits"
     claude_args: list[str] = field(default_factory=list)
     max_stalls: int = 2
+    stale: int = 1800  # seconds without a checkpoint before a driver counts as gone
+    cooldown: int = 3600  # seconds to sit out after hitting a usage limit
 
 
 def remote_states(repo: Repo) -> dict[str, dict]:
@@ -73,14 +82,28 @@ def remote_states(repo: Repo) -> dict[str, dict]:
     return states
 
 
-def my_turn(state: dict, me: str, now: float, grace: int) -> str | None:
+def my_turn(state: dict, me: str, now: float, grace: int, stale: int = 1800) -> str | None:
     """Why this person should pick up now, or None."""
-    if state.get("status", "active") != "active" or state.get("driver"):
+    if state.get("status", "active") != "active":
+        return None
+    if parse_ts(state.get("out", {}).get(me) or "").timestamp() > now:
+        return None  # I hit my usage limit recently; sit out
+    rot = state.get("rotation") or state.get("members") or []
+    driver = state.get("driver")
+    if driver:
+        # A driver who has not checkpointed for a long time is gone (machine asleep, offline, crashed).
+        if driver == me or me not in rot or state.get("mode") != "round_robin":
+            return None
+        cps = state.get("checkpoints") or []
+        beats = [state.get("driver_since") or ""] + ([cps[-1].get("ts") or ""] if cps else [])
+        idle = now - max(parse_ts(b).timestamp() for b in beats)
+        distance = (rot.index(me) - rot.index(driver)) % len(rot) if driver in rot else rot.index(me) + 1
+        if idle > stale + grace * (distance - 1):
+            return f"@{driver} has gone quiet for {idle / 60:.0f} min"
         return None
     nxt = state.get("next")
     if nxt == me:
         return "it is your turn"
-    rot = state.get("rotation") or state.get("members") or []
     if me not in rot:
         return None
     if not nxt or nxt not in rot:
@@ -117,6 +140,12 @@ def workdir(repo: Repo, branch: str) -> Path:
     return path
 
 
+def dedicated(wd: Path) -> bool:
+    """True for a worktree the listener made for itself, as opposed to the person's own checkout."""
+    home = Path(os.environ.get("RELAY_HOME") or Path.home() / ".relay")
+    return (home / "work").resolve() in wd.resolve().parents
+
+
 def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str) -> int:
     # Do not leak this process's own agent session into the child.
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") or k == "CLAUDE_CONFIG_DIR"}
@@ -128,7 +157,7 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
     else:
         server = {
             "command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"],
-            "env": {"RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me},
+            "env": {"RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me, "RELAY_UNATTENDED": "1"},
         }
         cmd = ["claude", "-p", prompt, "--mcp-config", json.dumps({"mcpServers": {"relay": server}})]
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
@@ -169,13 +198,19 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
                 if info.get("session") and info.get("stretch") == state.get("stretch"):
                     reason, resume = "continuing your unattended turn", True
             else:
-                reason = my_turn(state, me, time.time(), opts.grace)
+                reason = my_turn(state, me, time.time(), opts.grace, opts.stale)
             if not reason:
                 continue
+            takeover = bool(state.get("driver")) and not mine
             wd = workdir(repo, branch)
-            if git(wd, "status", "--porcelain").stdout.strip():
-                say(f"[{branch}] {reason}, but {wd} has uncommitted changes; leaving it alone")
-                continue
+            # Uncommitted changes are expected when continuing my own unattended turn.
+            if not resume and git(wd, "status", "--porcelain").stdout.strip():
+                if not dedicated(wd):
+                    say(f"[{branch}] {reason}, but {wd} has uncommitted changes; leaving it alone")
+                    continue
+                # Leftovers from a turn of mine that was interrupted and taken over. Keep them, out of the way.
+                git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
+                say(f"[{branch}] stashed leftovers from an interrupted turn in {wd}")
             # The same situation as the last time I acted means the agent made no progress.
             key = f"{state.get('stretch')}:{len(state.get('checkpoints', []))}:{status}:{state.get('driver')}"
             info["tries"] = info.get("tries", 0) + 1 if info.get("key") == key else 1
@@ -204,9 +239,23 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
         repo.save_local(loc)
         log_path = repo.relay_dir / "listen" / (re.sub(r"[^A-Za-z0-9_.\-]+", "__", branch) + ".log")
         say(f"[{branch}] {reason}: starting an agent as @{me} in {wd} (log: {log_path})")
-        code = launch(wd, RESUME_PROMPT if resume else PICKUP_PROMPT, info["session"], resume, opts, log_path, me)
+        prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
+        log_from = log_path.stat().st_size if log_path.exists() else 0
+        code = launch(wd, prompt, info["session"], resume, opts, log_path, me)
         started += 1
         after = remote_states(repo).get(branch, {})
+        holding = after.get("driver") == me or (not after.get("driver") and after.get("next") == me)
+        if code != 0 and holding and after.get("status", "active") == "active":
+            with log_path.open(errors="replace") as f:
+                f.seek(log_from)
+                tail = f.read()[-3000:]
+            if LIMIT_RE.search(tail):
+                try:
+                    out = Relay(str(wd)).pass_turn("hit their usage limit", opts.cooldown)
+                    say(f"[{branch}] @{me} hit a usage limit: {out.splitlines()[0]} Sitting out for {opts.cooldown // 60} min.")
+                    after = remote_states(repo).get(branch, {})
+                except RelayError as e:
+                    say(f"[{branch}] @{me} hit a usage limit, but the turn could not be passed: {e}")
         who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
         say(f"[{branch}] agent exited ({code}); relay is {after.get('status', 'active')}, {who}")
     return started

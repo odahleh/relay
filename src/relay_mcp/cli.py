@@ -110,11 +110,15 @@ def main(argv: list[str] | None = None) -> int:
     say.add_argument("message")
     measure = sub.add_parser("measure", help="how much of a session transcript is bulky output")
     measure.add_argument("transcript", nargs="?")
+    ps = sub.add_parser("pass", help="out of budget? give your turn to the next person")
+    ps.add_argument("reason", nargs="?", default="")
     sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
     ls = sub.add_parser("listen", help="pick up relays automatically when it is your turn")
     ls.add_argument("--once", action="store_true", help="check once and exit")
     ls.add_argument("--interval", type=int, default=30, help="seconds between checks (default 30)")
     ls.add_argument("--grace", type=int, default=600, help="seconds before stepping in for someone who has not picked up (default 600)")
+    ls.add_argument("--stale", type=int, default=1800, help="seconds without a checkpoint before taking over from a driver who went quiet (default 1800)")
+    ls.add_argument("--cooldown", type=int, default=3600, help="seconds to sit out after hitting a usage limit (default 3600)")
     ls.add_argument("--timeout", type=int, default=7200, help="longest a single unattended run may last, in seconds")
     ls.add_argument("--permission-mode", default="acceptEdits", help="Claude Code permission mode for unattended runs")
     ls.add_argument("--claude-args", default="", help="extra arguments passed to `claude`, as one quoted string")
@@ -132,7 +136,10 @@ def main(argv: list[str] | None = None) -> int:
 
         from .listen import Options, listen
 
-        opts = Options(args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.claude_args))
+        opts = Options(
+            args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.claude_args),
+            stale=args.stale, cooldown=args.cooldown,
+        )
         try:
             return listen(opts, once=args.once)
         except RelayError as e:
@@ -145,7 +152,10 @@ def main(argv: list[str] | None = None) -> int:
         from .core import Relay
 
         relay = Relay()
-        print(relay.status() if args.cmd == "status" else relay.say(args.message))
+        if args.cmd == "pass":
+            print(relay.pass_turn(args.reason))
+        else:
+            print(relay.status() if args.cmd == "status" else relay.say(args.message))
         return 0
     except RelayError as e:
         print(f"relay: {e}", file=sys.stderr)

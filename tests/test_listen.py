@@ -7,8 +7,10 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from relay_mcp.core import Relay
-from relay_mcp.gitutil import now_iso
+from relay_mcp.gitutil import RelayError, now_iso, parse_ts
 from relay_mcp.listen import Options, my_turn, run_once
 from relay_mcp.store import Repo
 from test_relay import USAGE, Transcript, sh, world  # noqa: F401  (world is a fixture)
@@ -120,4 +122,58 @@ def test_next_in_line_steps_in_when_someone_is_away(world, monkeypatch):
     assert listen_as(world, monkeypatch, "alice", "finish", grace=600)[0] == 0
     n, said = listen_as(world, monkeypatch, "alice", "finish", grace=0)
     assert n == 1 and "@bob has not picked up" in said[0]
+    assert state_of(world)["status"] == "done"
+
+
+def test_stale_driver_rules():
+    old = "2026-01-01T00:00:00+00:00"
+    base = {"status": "active", "mode": "round_robin", "driver": "alice", "driver_since": old, "rotation": ["alice", "bob", "cara"], "checkpoints": []}
+    t0 = parse_ts(old).timestamp()
+    assert my_turn(base, "bob", t0 + 1700, 600, 1800) is None  # alice may just be on a long step
+    assert "gone quiet" in my_turn(base, "bob", t0 + 1900, 600, 1800)
+    assert my_turn(base, "cara", t0 + 1900, 600, 1800) is None  # bob gets the first go
+    assert "gone quiet" in my_turn(base, "cara", t0 + 2500, 600, 1800)
+    assert my_turn(base, "alice", t0 + 9999, 600, 1800) is None
+    assert my_turn({**base, "mode": "manual"}, "bob", t0 + 9999, 600, 1800) is None  # people decide in manual mode
+    fresh = {**base, "checkpoints": [{"ts": "2026-01-01T00:30:00+00:00"}]}
+    assert my_turn(fresh, "bob", t0 + 1900, 600, 1800) is None  # a checkpoint is a heartbeat
+    out = {**base, "driver": None, "next": "bob", "out": {"bob": "2026-01-01T02:00:00+00:00"}}
+    assert my_turn(out, "bob", t0 + 60, 600, 1800) is None  # sitting out after a usage limit
+    assert my_turn(out, "bob", t0 + 7300, 600, 1800) == "it is your turn"
+
+
+def test_usage_limit_passes_the_turn(world, monkeypatch):
+    start_round_robin(world)  # bob is next
+    n, said = listen_as(world, monkeypatch, "bob", "limit")
+    assert n == 1 and "hit a usage limit" in said[-2] and "Passed to @alice" in said[-2]
+    st = state_of(world)
+    assert st["driver"] is None and st["next"] == "alice" and st["status"] == "active" and "bob" in st["out"]
+    assert listen_as(world, monkeypatch, "bob", "finish", grace=0)[0] == 0  # bob sits out, even when alice is slow
+
+    n, _ = listen_as(world, monkeypatch, "alice", "limit-midturn")  # alice picks up, then runs out mid-turn
+    assert n == 1
+    st = state_of(world)
+    # Everyone is out now, so it goes to whoever is back soonest; nothing was lost on the way.
+    assert st["driver"] is None and st["next"] == "bob" and st["handoffs"][-1]["kind"] == "handoff"
+    assert "half-done" in sh(world.remote, "git", "show", "feature/rr:app.py")
+    assert listen_as(world, monkeypatch, "bob", "finish")[0] == 0  # bob waits out the hour before trying again
+
+    monkeypatch.setenv("RELAY_USER", "alice")
+    with pytest.raises(RelayError, match="not your turn"):
+        Relay(str(world.a)).pass_turn()
+
+
+def test_quiet_driver_is_taken_over(world, monkeypatch):
+    start_round_robin(world)
+    n, _ = listen_as(world, monkeypatch, "bob", "die-midturn")  # bob's agent picks up, then vanishes
+    assert n == 1 and state_of(world)["driver"] == "bob"
+    assert listen_as(world, monkeypatch, "alice", "finish", stale=1800)[0] == 0  # too soon
+    n, said = listen_as(world, monkeypatch, "alice", "work-handoff", stale=0)
+    assert n == 1 and "@bob has gone quiet" in said[0]
+    st = state_of(world)
+    assert st["driver"] is None and st["next"] == "bob" and st["stretch"] == 3
+    assert "lost work" not in sh(world.remote, "git", "show", "feature/rr:app.py")
+    # Bob's machine comes back. His half-finished edits are set aside, not lost, and he takes his turn.
+    n, said = listen_as(world, monkeypatch, "bob", "finish")
+    assert n == 1 and "stashed leftovers" in said[0]
     assert state_of(world)["status"] == "done"

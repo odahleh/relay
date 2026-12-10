@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .gitutil import RelayError, git, now_iso, parse_ts
@@ -114,7 +116,12 @@ class Relay:
         rot = state.get("rotation") or []
         if len(rot) < 2:
             return None
-        return rot[(rot.index(self.me) + 1) % len(rot)] if self.me in rot else rot[0]
+        i = rot.index(self.me) if self.me in rot else -1
+        order = [p for p in (rot[(i + k) % len(rot)] for k in range(1, len(rot) + 1)) if p != self.me]
+        # Skip people who are out of budget for now; if everyone is, the one back soonest.
+        back = {p: parse_ts(state.get("out", {}).get(p) or "").timestamp() for p in order}
+        live = [p for p in order if back[p] <= time.time()]
+        return live[0] if live else min(order, key=back.get)
 
     # -- thread -------------------------------------------------------------
     def _thread(self, state: dict):
@@ -188,6 +195,12 @@ class Relay:
     def _require_driver(self, state: dict) -> None:
         if state.get("driver") != self.me:
             who = f"@{state['driver']} is" if state.get("driver") else "nobody is"
+            if state.get("driver") and self._lb().get("started_at"):
+                raise RelayError(
+                    f"@{state['driver']} took over this relay while you (@{self.me}) were quiet, and continued "
+                    "from your last checkpoint. Stop working on this task now and do not commit: "
+                    "anything since that checkpoint is only in this working copy."
+                )
             raise RelayError(
                 f"You (@{self.me}) are not driving this relay; {who}. "
                 "Call relay_pickup to take over before doing relay work."
@@ -297,12 +310,13 @@ class Relay:
             if driver != self.me:
                 state["stretch"] += 1
             state.update(driver=self.me, driver_since=now_iso(), next=None, status="active")
+            state.get("out", {}).pop(self.me, None)
             if self.me not in state["members"]:
                 state["members"].append(self.me)
             if state.get("rotation") is not None and self.me not in state["rotation"]:
                 state["rotation"].append(self.me)
             self._open_stretch(state)
-            verb = "took over from @" + driver if driver and driver != self.me else "picked up the relay"
+            verb = f"took over from @{driver}, who went quiet mid-turn" if driver and driver != self.me else "picked up the relay"
             self._post(state, f"**@{self.me} {verb}** (stretch {state['stretch']}).", warnings)
         context = self._context(state, trail_tokens, warnings)
         self.store.save(state)
@@ -473,6 +487,36 @@ class Relay:
         state = self._load()
         self._require_driver(state)
         return self._release(state, "park", question, self.me, "Parked: waiting on a human")
+
+    def pass_turn(self, why: str = "", cooldown: int = 3600) -> str:
+        """Give the turn to the next person without an agent: for when this account is out of budget."""
+        state = self._load()
+        if state.get("status", "active") != "active":
+            raise RelayError(f"This relay is {state.get('status')}; there is no turn to pass.")
+        driving = state.get("driver") == self.me
+        if not driving and (state.get("driver") or state.get("next") != self.me):
+            raise RelayError("It is not your turn, so there is nothing to pass.")
+        until = datetime.fromtimestamp(time.time() + cooldown, timezone.utc).isoformat(timespec="seconds")
+        state.setdefault("out", {})[self.me] = until
+        nxt = self._next_in_rotation(state)
+        if not nxt:
+            raise RelayError("There is nobody else in this relay to pass the turn to.")
+        why = why or "is out of budget for now"
+        if driving:
+            notes = (
+                f"@{self.me} {why}, so the turn was cut short. Work in progress was committed as it stood "
+                "and may be half-done: read the last steps in the log before continuing."
+            )
+            return self._release(state, "handoff", notes, nxt, "Passed mid-turn")
+        warnings: list[str] = []
+        state.update(next=nxt, handoff_at=now_iso())
+        state["handoffs"].append({"from": self.me, "to": nxt, "ts": now_iso(), "notes": why, "checkpoint": len(state["checkpoints"]), "kind": "pass"})
+        self._post(state, f"**@{self.me} passed** to @{nxt}: @{self.me} {why}.", warnings)
+        self.store.save(state)
+        err = self.store.commit(f"relay: pass by {self.me}", push=True)
+        if err:
+            warnings.append(f"Log not pushed ({err}).")
+        return "\n".join([f"Passed to @{nxt}."] + [f"Warning: {w}" for w in warnings])
 
     def post(self, message: str) -> str:
         state = self._load()

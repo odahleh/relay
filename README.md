@@ -21,7 +21,7 @@
 <p>
   <a href="#quickstart">Quickstart</a> ·
   <a href="#how-it-works">How it works</a> ·
-  <a href="#what-stops-it">What stops it</a> ·
+  <a href="#what-keeps-it-moving">What keeps it moving</a> ·
   <a href="#tools">Tools</a> ·
   <a href="#limits">Limits</a> ·
   <a href="docs/design.md">Design notes</a>
@@ -106,13 +106,20 @@ flowchart LR
 2. That person's listener notices and starts an agent on **their** account, in a separate worktree under `~/.relay/work/`, so their own checkout is not touched.
 3. That agent loads the goal, the handoff notes, every checkpoint, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
 
+### What keeps it moving
+
+| | |
+| --- | --- |
+| **Someone is away** | If the next person's listener does not pick up within 10 minutes (`--grace`), the person after them steps in. |
+| **The driver goes quiet** | If the driver has not checkpointed for 30 minutes (`--stale`), say because their laptop went to sleep, the next person takes over from the last checkpoint. Work after that checkpoint stays on the first machine, stashed. |
+| **Someone runs out of usage** | When an unattended agent hits its account's usage limit, the listener passes the turn on, with work in progress committed, and that person sits out for an hour (`--cooldown`). In your own session, run `relay pass`. |
+
 ### What stops it
 
 | | |
 | --- | --- |
 | **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
 | **It gets stuck** | If an unattended agent exits twice without progress, the relay parks itself and says so in the thread. |
-| **Someone is away** | If the next person's listener does not pick up within 10 minutes (`--grace`), the person after them steps in. |
 | **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
 
 ### What an unattended agent may do
@@ -218,6 +225,7 @@ It prints nothing until a threshold is crossed. Written against the documented h
 - **Checkpoints run `git add -A`** on your feature branch. Keep secrets and junk in `.gitignore`.
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
 - **Hands-free mode needs each person's machine on** with `relay listen` running, and has run only one small real task so far. Start with something low-stakes.
+- **Usage-limit detection is a text match** on the agent's error output, tested only with a stand-in agent, never against a real limit. If it misses, the relay parks for a human instead of passing on.
 - **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under 500k units waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.
 - Claude Code's transcript format is internal and may change; relay skips what it does not recognise.

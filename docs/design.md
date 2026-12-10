@@ -50,10 +50,12 @@ An earlier idea was to store references to commits and regenerate output from gi
 
 - The seat is open and I am `next`: yes.
 - The seat is open, someone else is `next`, and they have been silent for `grace × (my distance from them in the rotation)`: yes.
+- Someone is driving but has not checkpointed for `stale` (plus `grace` per extra place in the rotation): yes, with a forced pickup from their last checkpoint. A checkpoint is the heartbeat. Round robin only.
+- I hit a usage limit less than `cooldown` ago (`out` in the state): no.
 - The relay is parked on me and a teammate has replied: yes.
 - I am the driver, and the turn was started by this listener but the agent exited: continue it (same session).
 
-Then it runs `claude -p` in the branch's checkout (or a dedicated worktree under `~/.relay/work/`), with the relay MCP server attached and a fixed session id so the transcript can be found. Agent sessions it did not start are never touched. If the relay looks the same after two runs, the listener parks it for a human instead of burning tokens.
+Then it runs `claude -p` in the branch's checkout (or a dedicated worktree under `~/.relay/work/`), with the relay MCP server attached and a fixed session id so the transcript can be found. Agent sessions it did not start are never touched. If the relay looks the same after two runs, the listener parks it for a human instead of burning tokens. If a run fails with a usage-limit message, the listener itself (no tokens) commits the work in progress and passes the turn to the next person who is not sitting out.
 
 An agent ends a turn in one of three ways: `relay_handoff` (pass it on), `relay_finish` (done), `relay_park` (needs a human).
 
