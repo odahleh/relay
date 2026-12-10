@@ -28,3 +28,8 @@ def begin(world, **kw):
 
 def test_branch_names_do_not_collide():
     assert safe_name("exp/a-c") != safe_name("exp__a-c")
+
+
+def test_a_subagent_driver_still_gets_a_log():
+    line = {"type": "assistant", "timestamp": "t", "isSidechain": True, "message": {"content": [{"type": "text", "text": "hi"}]}}
+    assert [e["text"] for e in normalize(line)] == ["hi"]

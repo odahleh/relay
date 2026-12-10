@@ -111,7 +111,7 @@ def _result_text(content) -> str:
 def normalize(line: dict) -> list[dict]:
     """One transcript line -> zero or more neutral events."""
     kind = line.get("type")
-    if kind not in ("user", "assistant") or line.get("isSidechain"):
+    if kind not in ("user", "assistant"):
         return []
     msg = line.get("message")
     if not isinstance(msg, dict):
