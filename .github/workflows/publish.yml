@@ -1,0 +1,18 @@
+# Publishes the checked-out version to PyPI. Run it by hand from the Actions tab.
+# One-time setup: on pypi.org add a "trusted publisher" for project `agent-relay`,
+# owner `odahleh`, repository `relay`, workflow `publish.yml`, environment `pypi`.
+name: publish
+on:
+  workflow_dispatch:
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run pytest -q
+      - run: uv build
+      - uses: pypa/gh-action-pypi-publish@release/v1
