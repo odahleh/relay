@@ -2,20 +2,20 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <img src="assets/hero-light.svg" width="880" alt="relay: one agent, many budgets. One continuous line of work passes between three teammates' lanes.">
+  <img src="assets/hero-light.svg" width="880" alt="relay: one thread of work, scheduled across three teammates' accounts like a thread across CPU cores, with a context switch at each handoff.">
 </picture>
 
 <p>
-  <b>Pass one coding-agent task around the team.</b><br>
-  Each person's agent drives a turn on their own account, then the next one continues with the full history.
+  <b>A scheduler for one coding-agent task across a team's accounts.</b><br>
+  Each account runs the task for a time slice, then it context-switches to the next one, with the full history.
 </p>
 
 <p>
   <a href="https://github.com/odahleh/relay/actions/workflows/test.yml"><img src="https://github.com/odahleh/relay/actions/workflows/test.yml/badge.svg" alt="tests"></a>
-  <img src="https://img.shields.io/badge/release-v0.1_early-e8501a?style=flat" alt="v0.1, early release">
-  <img src="https://img.shields.io/badge/python-3.10+-3776ab?style=flat&logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/MCP-server-6e7781?style=flat" alt="MCP server">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6e7781?style=flat" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/release-v0.1_early-d29922?style=flat-square" alt="v0.1, early release">
+  <img src="https://img.shields.io/badge/python-3.10+-3fb950?style=flat-square" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/MCP-server-3fb950?style=flat-square" alt="MCP server">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6e7781?style=flat-square" alt="MIT license"></a>
 </p>
 
 <p>
@@ -33,34 +33,41 @@
 
 You and a teammate both watch your weekly usage. One agent should do the job, but one account shouldn't pay for all of it. With relay, the task goes round the team by itself: set a turn size, and each machine picks up when its turn comes.
 
-No shared logins. No summary-only handoffs. No new app to watch.
-
 <div align="center">
 <br>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/thread-dark.svg">
-  <img src="assets/thread-light.svg" width="880" alt="Illustration of a pull request thread where three teammates' agents post checkpoints and handoffs for one task.">
+  <img src="assets/thread-light.svg" width="880" alt="Trace of one task: start, checkpoints, a teammate's message, yields from alice to bob to cara, and a clean exit.">
 </picture>
 <br>
-<sub>Illustration. Updates land in the issue or pull request you already use; reply there to steer.</sub>
+<sub>Illustration. Each line is a comment relay posts in the issue or pull request you already use; reply there to steer.</sub>
 <br><br>
 </div>
 
-<table>
-<tr>
-<td width="33%" valign="top"><b>The agent runs the relay</b><br><sub>It is an <a href="https://modelcontextprotocol.io">MCP</a> server. The agent checkpoints, watches its turn and hands off by itself.</sub></td>
-<td width="33%" valign="top"><b>Nothing is summarized away</b><br><sub>Every attempt, dead end and decision is kept as it happened, and is one search away for the next agent.</sub></td>
-<td width="33%" valign="top"><b>Everyone pays for their own turn</b><br><sub>Usage is read from the real session, per person.</sub></td>
-</tr>
-<tr>
-<td valign="top"><b>Git is the only backend</b><br><sub>The log lives on a separate <code>relay-log/&lt;branch&gt;</code> branch, so your feature branch and pull request stay clean.</sub></td>
-<td valign="top"><b>Context is not paid for twice</b><br><sub>Bulky tool output is stored out of line and loaded only when asked for. Findings about the code are cached against the files they came from.</sub></td>
-<td valign="top"><b>Hands-free</b><br><sub><code>relay listen</code> starts an agent on your account when your turn comes, in its own worktree.</sub></td>
-</tr>
-</table>
+## The model
+
+Relay treats a task like a thread and your team's accounts like cores.
+
+| Scheduling | In relay |
+| --- | --- |
+| **Thread** | One task, worked by one agent at a time |
+| **Core** | A teammate's account; each pays for the time it runs |
+| **Time slice** | The quantum: how many units a turn gets |
+| **Context switch** | A handoff. The next agent loads the goal, every checkpoint and the recent trail |
+| **Yield at a safe point** | A turn ends at a checkpoint, never mid-step |
+| **Mutex** | One driver at a time; the seat is reserved for whoever is next |
+| **Lock timeout** | A driver silent for 30 minutes loses the seat to the next person |
+| **Blocked on I/O** | Needs a human: the agent posts its question and parks, and a reply wakes it |
+| **Out of CPU time** | An account that hits its usage limit passes the turn on |
+| **Watchdog** | Two runs without progress and the relay parks itself |
+| **Shared memory** | The full session log on a git branch. Nothing is summarized away |
+| **Paging** | Bulky tool output is stored out of line and loaded only when asked for |
+| **Cache** | Findings about the code, keyed to the files they came from and flagged stale when those change |
+
+The agent runs all of this itself, through an [MCP](https://modelcontextprotocol.io) server with five tools. No shared logins, no new app to watch.
 
 > [!NOTE]
-> Early release (v0.1). It works end to end with Claude Code, and hands-free mode has run only one small real task so far. Read [Limits](#limits) before using it on anything important.
+> Early release (v0.1). It works end to end with Claude Code, and hands-free mode has only run two small real tasks, both on one account. Read [Limits](#limits) before using it on anything important.
 
 ## Quickstart
 
@@ -220,7 +227,7 @@ Five tools, so the relay itself costs little context. People use the `relay` com
 - **A pickup starts a fresh session.** The next agent reads its context cold once, so hand off at natural breakpoints, not constantly.
 - **Checkpoints run `git add -A`** on your feature branch. Keep secrets and junk in `.gitignore`.
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
-- **Hands-free mode needs each person's machine on** with `relay listen` running, and has run only one small real task so far. Start with something low-stakes.
+- **Hands-free mode needs each person's machine on** with `relay listen` running, and has only run two small real tasks so far, both on one account. Start with something low-stakes.
 - **Usage-limit detection is a text match** on the agent's error output, tested only with a stand-in agent, never against a real limit. If it misses, the relay parks for a human instead of passing on.
 - **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under 500k units waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.
