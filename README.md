@@ -1,55 +1,87 @@
-# relay
+<div align="center">
 
-**One agent, many budgets.** Pass a single coding-agent task between teammates. Each person's agent drives for a turn on that person's own account, then hands off, and the next agent continues with the full history: every attempt, every dead end, every decision.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <img src="assets/hero-light.svg" width="880" alt="relay: one agent, many budgets. One continuous line of work passes between three teammates' lanes.">
+</picture>
 
-It can run hands-free: set a turn size, and the task goes round the team by itself, each machine picking up when its turn comes.
+<p>
+  <b>Pass one coding-agent task around the team.</b><br>
+  Each person's agent drives a turn on their own account, then the next one continues with the full history.
+</p>
 
-No shared logins, no summary-only handoffs, no new app to watch. State lives in git; progress shows up in the issue or pull request you already use.
+<p>
+  <a href="https://github.com/odahleh/relay/actions/workflows/test.yml"><img src="https://github.com/odahleh/relay/actions/workflows/test.yml/badge.svg" alt="tests"></a>
+  <img src="https://img.shields.io/badge/release-v0.1_early-e8501a?style=flat" alt="v0.1, early release">
+  <img src="https://img.shields.io/badge/python-3.10+-3776ab?style=flat&logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/MCP-server-6e7781?style=flat" alt="MCP server">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6e7781?style=flat" alt="MIT license"></a>
+</p>
 
-> Early release (v0.1). It works end to end with Claude Code. See [Limits](#limits) before using it on anything important.
+<p>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#what-stops-it">What stops it</a> ·
+  <a href="#tools">Tools</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="docs/design.md">Design notes</a>
+</p>
 
-## How it works
+</div>
 
-```mermaid
-flowchart LR
-  A[A's agent works<br/>posts each step] --> L[Nears A's budget<br/>checkpoints code + log]
-  L -- relay_handoff --> S[(Feature branch + log branch<br/>thread: B is up)]
-  S -- B's listener sees it --> B[B's agent picks up<br/>on B's account]
-  B --> C[Continues the task]
-  C -- turn used up --> S
-```
+<br>
 
-- **The agent runs the relay.** It is an [MCP](https://modelcontextprotocol.io) server; the agent checkpoints, watches its budget and hands off by itself.
-- **The log lives in git**, on a separate `relay-log/<branch>` branch, so your feature branch and pull request stay clean.
-- **Nothing is summarized away.** Messages and tool calls are kept as they happened. Bulky tool output is stored out of line and loaded only when asked for, which is where most of the tokens go.
-- **Findings are cached.** What one agent works out about the code is saved against the files it read, and flagged stale when they change.
-- **Each person pays for their own turn.** Usage is read from the real session, per person.
+You and a teammate both watch your weekly usage. One agent should do the job, but one account shouldn't pay for all of it. With relay, the task goes round the team by itself: set a turn size, and each machine picks up when its turn comes.
 
-## Install
+No shared logins. No summary-only handoffs. No new app to watch.
 
-Each person, once, inside the project they will work in:
+<div align="center">
+<br>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/thread-dark.svg">
+  <img src="assets/thread-light.svg" width="880" alt="Illustration of a pull request thread where three teammates' agents post checkpoints and handoffs for one task.">
+</picture>
+<br>
+<sub>Illustration. Updates land in the issue or pull request you already use; reply there to steer.</sub>
+<br><br>
+</div>
+
+<table>
+<tr>
+<td width="33%" valign="top"><b>The agent runs the relay</b><br><sub>It is an <a href="https://modelcontextprotocol.io">MCP</a> server. The agent checkpoints, watches its turn and hands off by itself.</sub></td>
+<td width="33%" valign="top"><b>Nothing is summarized away</b><br><sub>Every attempt, dead end and decision is kept as it happened, and is one search away for the next agent.</sub></td>
+<td width="33%" valign="top"><b>Everyone pays for their own turn</b><br><sub>Usage is read from the real session, per person.</sub></td>
+</tr>
+<tr>
+<td valign="top"><b>Git is the only backend</b><br><sub>The log lives on a separate <code>relay-log/&lt;branch&gt;</code> branch, so your feature branch and pull request stay clean.</sub></td>
+<td valign="top"><b>Context is not paid for twice</b><br><sub>Bulky tool output is stored out of line and loaded only when asked for. Findings about the code are cached against the files they came from.</sub></td>
+<td valign="top"><b>Hands-free</b><br><sub><code>relay listen</code> starts an agent on your account when your turn comes, in its own worktree.</sub></td>
+</tr>
+</table>
+
+> [!NOTE]
+> Early release (v0.1). It works end to end with Claude Code, and hands-free mode has run only one small real task so far. Read [Limits](#limits) before using it on anything important.
+
+## Quickstart
+
+Needs [uv](https://docs.astral.sh/uv/), git, and (for GitHub threads) the [`gh`](https://cli.github.com) CLI, logged in.
+
+**1. Everyone installs**, once, inside the project:
 
 ```sh
 claude mcp add relay -- uvx --from git+https://github.com/odahleh/relay relay mcp
-```
-
-That registers the server for you in this project only. It needs [uv](https://docs.astral.sh/uv/), git, and (for GitHub threads) the [`gh`](https://cli.github.com) CLI, logged in.
-
-For the `relay` command line, which hands-free mode needs:
-
-```sh
 uv tool install git+https://github.com/odahleh/relay
 ```
 
-## Use: hands-free round robin
+The first line registers the server for you in this project only. The second adds the `relay` command.
 
-**Everyone** leaves a listener running in their clone of the project:
+**2. Everyone leaves a listener running** in their clone:
 
 ```sh
 relay listen
 ```
 
-**One person** starts, on a feature branch:
+**3. One person starts**, on a feature branch, by telling their agent:
 
 ```sh
 git switch -c feature/faster-search
@@ -57,20 +89,31 @@ git switch -c feature/faster-search
 
 > Start a relay: make search results load in under 200 ms. Round robin with @bob and @cara. Post updates on PR 42.
 
-The agent picks a turn size that suits the task (or give one: "turns of 1.5M units"). From there:
+The agent picks a turn size that suits the task, or give one: "turns of 1.5M units". Nobody has to say go after that.
 
-1. The driving agent works and checkpoints. When its turn reaches the quantum, it hands off to the next person in the rotation.
-2. That person's listener notices, and starts an agent on **their** account, in a separate worktree under `~/.relay/work/`, so their own checkout is not touched.
-3. That agent picks up with the full context, works its turn, and hands off again. Round and round until an agent calls the task finished.
+## How it works
 
-Nobody has to say go. Things that stop it:
+```mermaid
+flowchart LR
+  A[A's agent works<br/>posts each step] --> L[Turn reaches the quantum<br/>checkpoints code + log]
+  L -- relay_handoff --> S[(Feature branch + log branch<br/>thread: B is up)]
+  S -- B's listener sees it --> B[B's agent picks up<br/>on B's account]
+  B --> C[Continues the task]
+  C -- turn used up --> S
+```
 
-- **It needs a human.** The agent posts its question in the thread and parks. Any reply from a teammate wakes it.
-- **It gets stuck.** If an unattended agent exits twice without progress, the relay parks itself and says so in the thread.
-- **Someone is away.** If the next person's listener does not pick up within 10 minutes (`--grace`), the person after them steps in.
-- **Your checkout has uncommitted changes** on the relay's branch. The listener leaves it alone until it is clean.
+1. The driving agent works and checkpoints. At the first checkpoint after its turn reaches the quantum, it hands off to the next person in the rotation. A turn is never cut off mid-step.
+2. That person's listener notices and starts an agent on **their** account, in a separate worktree under `~/.relay/work/`, so their own checkout is not touched.
+3. That agent loads the goal, the handoff notes, every checkpoint, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
 
-A turn is not cut off mid-step: it ends at the first checkpoint after the quantum is reached.
+### What stops it
+
+| | |
+| --- | --- |
+| **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
+| **It gets stuck** | If an unattended agent exits twice without progress, the relay parks itself and says so in the thread. |
+| **Someone is away** | If the next person's listener does not pick up within 10 minutes (`--grace`), the person after them steps in. |
+| **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
 
 ### What an unattended agent may do
 
@@ -82,7 +125,11 @@ It runs with Claude Code's `acceptEdits` mode plus the relay tools, and whatever
 
 Or pass flags through: `relay listen --permission-mode … --claude-args "…"`. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
 
-## Use: manual handoffs
+## More
+
+<details>
+<summary><b>Manual handoffs, without a listener</b></summary>
+<br>
 
 Without a quantum, people decide when to pass it on.
 
@@ -108,7 +155,11 @@ Bob's agent loads the goal, the handoff notes, every checkpoint, cached findings
 
 **Anyone** can steer by replying in the thread; the driving agent reads replies at each checkpoint. With the local thread, use `relay say "try the index first"` and `relay status`.
 
-### Where updates go
+</details>
+
+<details>
+<summary><b>Where updates go</b></summary>
+<br>
 
 | `thread` | Meaning |
 | --- | --- |
@@ -118,11 +169,31 @@ Bob's agent loads the goal, the handoff notes, every checkpoint, cached findings
 
 Only relay members (people who have driven, plus `teammates`) can steer through a GitHub thread; other commenters are ignored.
 
-### Budgets
+</details>
+
+<details>
+<summary><b>Budgets and units</b></summary>
+<br>
 
 A budget is in **units**: input-token equivalents, weighted by price (input ×1, cache write ×1.25, cache read ×0.1, output ×5). Relay reads real usage from the session transcript. To get a feel for the scale, run `relay measure` on a past session: it prints what that session cost in units.
 
 Units do not map exactly onto a subscription's weekly limit, which providers do not expose in tokens. Pick a number, watch `relay status`, adjust.
+
+</details>
+
+<details>
+<summary><b>Optional: budget nudges between checkpoints</b></summary>
+<br>
+
+Relay reports the budget whenever the agent calls a relay tool. To also warn it mid-step, add a hook to `.claude/settings.local.json` (needs the `relay` command installed):
+
+```json
+{ "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command", "command": "relay hook" } ] } ] } }
+```
+
+It prints nothing until a threshold is crossed. Written against the documented hook format and unit-tested, but not yet proven in long real sessions.
+
+</details>
 
 ## Tools
 
@@ -151,16 +222,6 @@ Units do not map exactly onto a subscription's weekly limit, which providers do 
 - **GitHub and local threads only.** No Slack adapter yet.
 - Claude Code's transcript format is internal and may change; relay skips what it does not recognise.
 
-### Optional: budget nudges between checkpoints
-
-Relay reports the budget whenever the agent calls a relay tool. To also warn it mid-step, add a hook to `.claude/settings.local.json` (needs the `relay` command installed):
-
-```json
-{ "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command", "command": "relay hook" } ] } ] } }
-```
-
-It prints nothing until a threshold is crossed. Written against the documented hook format and unit-tested, but not yet proven in long real sessions.
-
 ## Develop
 
 ```sh
@@ -171,4 +232,4 @@ Design notes: [docs/design.md](docs/design.md). Issues and ideas welcome.
 
 ## License
 
-MIT
+[MIT](LICENSE)
