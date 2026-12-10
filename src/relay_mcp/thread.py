@@ -148,6 +148,26 @@ class GitHubThread:
         return messages, top_id, ignored
 
 
+def flush_outbox(repo, branches: set[str] | None = None) -> list[str]:
+    """Post queued updates whose relay log has reached the remote. Returns what could not be posted."""
+    rows, kept, errors, blocked = repo.outbox(), [], [], set()
+    if not rows:
+        return []
+    for row in rows:
+        b = row.get("branch")
+        if (branches is not None and b not in branches) or b in blocked:
+            kept.append(row)
+            continue
+        try:
+            GitHubThread(repo.top, row["repo"], row["number"]).post(row["body"], row.get("author", ""))
+        except RelayError as e:
+            kept.append(row)
+            blocked.add(b)  # keep this relay's later posts in order behind it
+            errors.append(f"An update for {row['repo']}#{row['number']} has not reached the thread and will be retried: {str(e)[:200]}")
+    repo.save_outbox(kept)
+    return errors
+
+
 def parse_thread_arg(value: str) -> tuple[str, int | None]:
     """'local' | 'new' | '12' | '#12' | an issue/PR URL -> (kind, number)."""
     v = (value or "local").strip().lower()

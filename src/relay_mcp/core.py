@@ -12,7 +12,7 @@ from pathlib import Path
 from .gitutil import RelayError, git, now_iso, parse_ts
 from .scrub import scrub
 from .store import Repo, Store, render
-from .thread import GitHubThread, LocalThread, parse_thread_arg
+from .thread import GitHubThread, LocalThread, flush_outbox, parse_thread_arg
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
 
 WARN_AT = 0.85
@@ -154,10 +154,26 @@ class Relay:
         return LocalThread(self.store)
 
     def _post(self, state: dict, body: str, warnings: list[str]) -> None:
-        try:
-            self._thread(state).post(body, self.me)
-        except RelayError as e:
-            warnings.append(f"Could not post to the thread: {e}")
+        th = self._thread(state)
+        if isinstance(th, LocalThread):
+            th.post(body, self.me)  # a file in the log: it travels with the same commit
+            return
+        # A GitHub thread must not announce what the remote log does not say yet: queue it until the push.
+        self.repo.save_outbox(self.repo.outbox() + [
+            {"branch": self.repo.branch, "repo": th.repo, "number": th.number, "body": body, "author": self.me}
+        ])
+
+    def _commit(self, message: str, warnings: list[str]) -> str | None:
+        """Commit and push the log, then tell the thread. Returns the error if the push did not happen."""
+        err = self.store.commit(message, push=True)
+        if err:
+            warnings.append(
+                f"The relay log was NOT pushed ({err}). It is saved on this machine and goes out with the next "
+                "relay command or `relay listen` poll; until then teammates and the thread do not see it."
+            )
+        else:
+            warnings += flush_outbox(self.repo, {self.repo.branch})
+        return err
 
     def _inbox(self, state: dict, warnings: list[str] | None = None) -> str:
         try:
@@ -303,9 +319,7 @@ class Relay:
         self._open_stretch(state, include_prior=include_prior_session)
         self._inbox(state)  # start the cursor after anything already in the thread
         self.store.save(state)
-        err = self.store.commit(f"relay: start by {self.me}", push=True)
-        if err:
-            warnings.append(f"Log not pushed yet ({err}); it will be retried at the next checkpoint.")
+        self._commit(f"relay: start by {self.me}", warnings)
         if r.has_remote:  # so teammates can check the branch out before the first checkpoint
             git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
         out = [
@@ -375,9 +389,7 @@ class Relay:
             self._post(state, f"**@{self.me} {verb}** (stretch {state['stretch']}).", warnings)
         context = self._context(state, trail_tokens, warnings)
         self.store.save(state)
-        err = self.store.commit(f"relay: pickup by {self.me}", push=True)
-        if err:
-            warnings.append(f"Log not pushed ({err}).")
+        self._commit(f"relay: pickup by {self.me}", warnings)
         return context + "".join(f"\nWarning: {w}" for w in warnings)
 
     def _context(self, state: dict, trail_tokens: int, warnings: list[str]) -> str:
@@ -493,9 +505,7 @@ class Relay:
         self._post(state, f"**Checkpoint {cp['n']}** · @{self.me} · `{cp['code_sha'][:7]}`{tail}\n\n{summary}", warnings)
         inbox = self._inbox(state, warnings)
         self.store.save(state)
-        err = self.store.commit(f"relay: checkpoint {cp['n']} by {self.me}", push=True)
-        if err:
-            warnings.append(f"Log not pushed ({err}).")
+        self._commit(f"relay: checkpoint {cp['n']} by {self.me}", warnings)
         out = [f"Checkpoint {cp['n']} saved: code at {cp['code_sha'][:7]}, {cp['events']} new events logged.", budget_line]
         if inbox:
             out.append(inbox)
@@ -512,7 +522,7 @@ class Relay:
         if cp.get("code_pushed") is False and kind != "park":
             # Handing off code nobody else can fetch would strand the next person.
             self.store.save(state)
-            self.store.commit(f"relay: checkpoint {cp['n']} by {self.me}", push=True)
+            self._commit(f"relay: checkpoint {cp['n']} by {self.me}", warnings)
             return "\n".join([
                 "NOT ENDED: your code could not be pushed, so the next person could not continue from it. "
                 "You are still driving.",
@@ -547,12 +557,10 @@ class Relay:
         self._post(state, body, warnings)
         # Unread messages stay unread: they are for whoever drives next (and they wake a parked relay).
         self.store.save(state)
-        err = self.store.commit(f"relay: {kind} by {self.me}", push=True)
+        self._commit(f"relay: {kind} by {self.me}", warnings)
         self._lb().pop("started_at", None)
         self._save_local()
         problems = list(warnings)
-        if err:
-            problems.append(f"The relay log was NOT pushed ({err}).")
         out = [result, budget_line]
         if problems:
             out.append("NOT FULLY SAVED — teammates may not see your work until this is fixed:")
@@ -601,9 +609,7 @@ class Relay:
         state["handoffs"].append({"from": self.me, "to": nxt, "ts": now_iso(), "notes": why, "checkpoint": len(state["checkpoints"]), "kind": "pass"})
         self._post(state, f"**@{self.me} passed** to @{nxt}: @{self.me} {why}.", warnings)
         self.store.save(state)
-        err = self.store.commit(f"relay: pass by {self.me}", push=True)
-        if err:
-            warnings.append(f"Log not pushed ({err}).")
+        self._commit(f"relay: pass by {self.me}", warnings)
         return "\n".join([f"Passed to @{nxt}."] + [f"Warning: {w}" for w in warnings])
 
     def post(self, message: str) -> str:
@@ -775,7 +781,24 @@ class Relay:
             pct = f" ({spent / budget:.0%})" if budget and spent is not None else ""
             out.append(f"  @{login}: spent {fmt(spent or 0)}{' of ' + fmt(budget) if budget else ''} units{pct}")
         for c in state["checkpoints"][-5:]:
-            out.append(f"  checkpoint {c['n']} [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}")
+            flag = " (code NOT committed)" if c.get("code_committed") is False else " (code NOT pushed)" if c.get("code_pushed") is False else ""
+            out.append(f"  checkpoint {c['n']} [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}{flag}")
+        last = state["handoffs"][-1] if state.get("handoffs") else None
+        if last and not state.get("driver") and state.get("status") != "done":
+            label = f"Question from @{last['from']}'s agent" if state.get("status") == "parked" else f"Handoff notes from @{last['from']}"
+            out.append(f"{label}:")
+            out += [f"  | {line}" for line in (last.get("notes") or "").splitlines()]
+        ahead = self.store.ahead()
+        if ahead:
+            out.append(
+                f"NOT PUSHED: {ahead} relay change(s) are saved only on this machine, so teammates cannot see them. "
+                "Check your connection and run `relay status` again."
+            )
+        else:
+            out += flush_outbox(self.repo, {self.repo.branch})
+        waiting = sum(1 for o in self.repo.outbox() if o.get("branch") == self.repo.branch)
+        if waiting:
+            out.append(f"NOT POSTED: {waiting} update(s) have not reached the thread yet.")
         stats = state.get("stats", {})
         if stats.get("raw_chars"):
             out.append(

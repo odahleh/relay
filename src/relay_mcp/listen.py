@@ -25,7 +25,8 @@ from pathlib import Path
 
 from .core import Relay
 from .gitutil import RelayError, git, now_iso, parse_ts
-from .store import Repo, safe_name
+from .store import Repo, Store, safe_name
+from .thread import flush_outbox
 
 PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
@@ -62,6 +63,7 @@ class Options:
     max_stalls: int = 2
     stale: int = 1800  # seconds without a checkpoint before a driver counts as gone
     cooldown: int = 3600  # seconds to sit out after hitting a usage limit
+    on_event: str = ""  # shell command run for every event, with the event as JSON on stdin
 
 
 def remote_states(repo: Repo) -> dict[str, dict]:
@@ -178,10 +180,54 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
             return 127
 
 
+def emitter(repo: Repo, opts: Options, say):
+    """Events go to the terminal, to .git/relay/listen/events.log, and to --on-event if given."""
+    def emit(event: str, branch: str, message: str, **extra) -> None:
+        say(f"[{branch}] {message}")
+        record = {"ts": now_iso(), "event": event, "branch": branch, "repo": str(repo.top), "message": message, **extra}
+        try:
+            log = repo.relay_dir / "listen" / "events.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if opts.on_event:
+                env = {**os.environ, "RELAY_EVENT": event, "RELAY_BRANCH": branch, "RELAY_MESSAGE": message}
+                subprocess.run(opts.on_event, shell=True, input=json.dumps(record) + "\n", text=True, env=env, timeout=30, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            pass  # a broken notifier must never stop the relay
+    return emit
+
+
+_last_post_errors: dict[str, str] = {}
+
+
+def send_pending(repo: Repo, emit) -> None:
+    """Push relay logs an earlier push left behind, then deliver the thread updates that were waiting on them."""
+    if not repo.has_remote:
+        return
+    synced = set()
+    for ref in git(repo.top, "for-each-ref", "--format=%(refname)", LOCAL_REF, check=False).stdout.split():
+        branch = ref[len(LOCAL_REF):]
+        remote = git(repo.top, "rev-parse", "-q", "--verify", LOG_REF + branch, check=False).stdout.strip()
+        if remote != git(repo.top, "rev-parse", ref).stdout.strip():
+            if git(repo.top, "merge-base", "--is-ancestor", remote or ref, ref, check=False).returncode == 0:
+                if git(repo.top, "push", "-q", "origin", f"{ref}:{ref}", check=False).returncode != 0:
+                    continue
+                emit("pushed", branch, "pushed relay changes that an earlier push had left on this machine")
+        synced.add(branch)
+    errors = flush_outbox(repo, synced)
+    key = str(repo.top)
+    if errors and _last_post_errors.get(key) != errors[0]:
+        emit("post-failed", "", errors[0])
+    _last_post_errors[key] = errors[0] if errors else ""
+
+
 def run_once(repo: Repo, opts: Options, say=print) -> int:
     """Look at every relay once; act on those waiting for me. Returns how many runs were started."""
     me = repo.me()
     started = 0
+    emit = emitter(repo, opts, say)
+    send_pending(repo, emit)
     for branch, state in sorted(remote_states(repo).items()):
         status = state.get("status", "active")
         if status == "done":
@@ -208,18 +254,18 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
             # Uncommitted changes are expected when continuing my own unattended turn.
             if not resume and git(wd, "status", "--porcelain").stdout.strip():
                 if not dedicated(wd):
-                    say(f"[{branch}] {reason}, but {wd} has uncommitted changes; leaving it alone")
+                    emit("skipped", branch, f"{reason}, but {wd} has uncommitted changes; leaving it alone")
                     continue
                 # Leftovers from a turn of mine that was interrupted and taken over. Keep them, out of the way.
                 git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
-                say(f"[{branch}] stashed leftovers from an interrupted turn in {wd}")
+                emit("stashed", branch, f"stashed leftovers from an interrupted turn in {wd}")
             # The same situation as the last time I acted means the agent made no progress.
             key = f"{state.get('stretch')}:{len(state.get('checkpoints', []))}:{status}:{state.get('driver')}"
             info["tries"] = info.get("tries", 0) + 1 if info.get("key") == key else 1
             info["key"] = key
             if info["tries"] > opts.max_stalls:
                 if not info.get("gave_up"):
-                    say(f"[{branch}] the agent ran {opts.max_stalls} times without progress; stopping and asking for a human")
+                    emit("stalled", branch, f"the agent ran {opts.max_stalls} times without progress; stopping and asking for a human")
                     if status != "parked":
                         relay = Relay(str(wd), resolve=False)
                         if not mine:
@@ -234,13 +280,13 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
                 continue
             info.pop("gave_up", None)
         except RelayError as e:
-            say(f"[{branch}] skipped: {e}")
+            emit("error", branch, f"skipped: {e}")
             continue
         if not resume:
             info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
         repo.save_local(loc)
         log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
-        say(f"[{branch}] {reason}: starting an agent as @{me} in {wd} (log: {log_path})")
+        emit("started", branch, f"{reason}: starting an agent as @{me} in {wd} (log: {log_path})", reason=reason, log=str(log_path))
         prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
         log_from = log_path.stat().st_size if log_path.exists() else 0
         code = launch(wd, prompt, info["session"], resume, opts, log_path, me)
@@ -251,10 +297,11 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
             f.seek(log_from)
             output = f.read()
         if UNTRUSTED in output and not info.get("warned_trust"):
-            say(
-                f"[{branch}] note: Claude Code ignored this project's allowed commands because you have not "
+            emit(
+                "warning", branch,
+                "note: Claude Code ignored this project's allowed commands because you have not "
                 f"trusted the folder. Open Claude Code once in {repo.top} and accept the prompt, or pass "
-                "--claude-args \"--allowedTools '…'\"."
+                "--claude-args \"--allowedTools '…'\".",
             )
             loc.setdefault("listen", {})[branch] = {**info, "warned_trust": True}
             repo.save_local(loc)
@@ -262,16 +309,31 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
             tail = output[-3000:]
             if LIMIT_RE.search(tail):
                 try:
-                    out = Relay(str(wd)).pass_turn("hit their usage limit", opts.cooldown)
-                    say(f"[{branch}] @{me} hit a usage limit: {out.splitlines()[0]} Sitting out for {opts.cooldown // 60} min.")
+                    out = Relay(str(wd), resolve=False).pass_turn("hit their usage limit", opts.cooldown)
+                    emit("limit", branch, f"@{me} hit a usage limit: {out.splitlines()[0]} Sitting out for {opts.cooldown // 60} min.")
                     after = remote_states(repo).get(branch, {})
                 except RelayError as e:
-                    say(f"[{branch}] @{me} hit a usage limit, but the turn could not be passed: {e}")
-        if dedicated(wd) and after.get("driver") != me and not git(wd, "status", "--porcelain", check=False).stdout.strip():
-            # Free the branch so the person can check it out themselves; the next run makes a new one.
-            git(repo.top, "worktree", "remove", wd, check=False)
+                    emit("error", branch, f"@{me} hit a usage limit, but the turn could not be passed: {e}")
+        send_pending(repo, emit)  # anything the agent could not push or post itself
+        after = remote_states(repo).get(branch, {})
+        if dedicated(wd) and after.get("driver") != me:
+            if git(wd, "status", "--porcelain", check=False).stdout.strip():
+                emit("leftover", branch, f"the agent left uncommitted changes in {wd}. They are NOT on the branch; commit and push them by hand if they matter.", path=str(wd))
+            else:
+                # Free the branch so the person can check it out themselves; the next run makes a new one.
+                git(repo.top, "worktree", "remove", wd, check=False)
         who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
-        say(f"[{branch}] agent exited ({code}); relay is {after.get('status', 'active')}, {who}")
+        status_after = after.get("status", "active")
+        last = (after.get("handoffs") or [{}])[-1]
+        mine_last = last.get("from") == me and last.get("checkpoint", 0) > len(state.get("checkpoints", []))
+        if status_after == "parked" and mine_last:
+            emit("parked", branch, "the agent needs a human. Its question:\n" + (last.get("notes") or ""), question=last.get("notes") or "", exit_code=code)
+        elif status_after == "done":
+            emit("finished", branch, f"agent exited ({code}); the relay is finished", exit_code=code)
+        elif mine_last:
+            emit("handed-off", branch, f"agent exited ({code}); handed off, {who}", exit_code=code, notes=last.get("notes") or "")
+        else:
+            emit("exited", branch, f"agent exited ({code}); relay is {status_after}, {who}", exit_code=code)
     return started
 
 

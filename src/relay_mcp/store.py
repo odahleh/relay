@@ -69,6 +69,17 @@ class Repo:
         self.relay_dir.mkdir(parents=True, exist_ok=True)
         self.local_path.write_text(json.dumps(data, indent=2))
 
+    # -- thread posts waiting for the log to be pushed (never shared) --------
+    def outbox(self) -> list[dict]:
+        try:
+            return json.loads((self.relay_dir / "outbox.json").read_text())
+        except (OSError, ValueError):
+            return []
+
+    def save_outbox(self, rows: list[dict]) -> None:
+        self.relay_dir.mkdir(parents=True, exist_ok=True)
+        (self.relay_dir / "outbox.json").write_text(json.dumps(rows, indent=2))
+
     def me(self) -> str:
         if os.environ.get("RELAY_USER"):
             return os.environ["RELAY_USER"]
@@ -164,13 +175,25 @@ class Store:
         if git(self.wt, "config", "--get", "core.sparseCheckout", check=False).stdout.strip() == "true":
             git(self.wt, "sparse-checkout", "disable", check=False)
 
-    def sync(self) -> None:
-        """Bring in the other side's log commits."""
+    def ahead(self) -> int:
+        """How many log commits exist only on this machine."""
+        if not self.repo.has_remote or not (self.wt / ".git").exists():
+            return 0
+        known = git(self.repo.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
+        p = git(self.wt, "rev-list", "--count", f"{self._remote_ref}..{self.lb}" if known else self.lb, check=False)
+        return int(p.stdout.strip() or 0) if p.returncode == 0 else 0
+
+    def sync(self, push: bool = True) -> None:
+        """Bring in the other side's log commits, and send any of mine that an earlier push left behind."""
         if not self.repo.has_remote:
             return
+        ref = f"{self.lb}:{self.lb}"
         p = git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
-        if p.returncode != 0:
-            return  # not pushed yet, or offline
+        if p.returncode != 0:  # not on the remote yet, or offline
+            if push and self.ahead():
+                git(self.wt, "push", "-q", "origin", ref, check=False)
+                git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+            return
         p = git(self.wt, "rebase", "-q", "--autostash", self._remote_ref, check=False)
         if p.returncode != 0:
             # Someone else changed the relay at the same moment and got there first. Their version
@@ -182,6 +205,9 @@ class Store:
                 "A teammate changed this relay at the same moment and got there first, so your last relay "
                 "action was NOT saved. Call pickup to see where things stand before doing anything else."
             )
+        if push and self.ahead():
+            git(self.wt, "push", "-q", "origin", ref, check=False)
+            git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
 
     def commit(self, message: str, push: bool = False) -> str | None:
         """Commit the log. Returns an error string if a requested push failed."""
@@ -199,9 +225,12 @@ class Store:
         ref = f"{self.lb}:{self.lb}"
         p = git(self.wt, "push", "-q", "origin", ref, check=False)
         if p.returncode != 0:
-            self.sync()
+            self.sync(push=False)
             p = git(self.wt, "push", "-q", "origin", ref, check=False)
-        return None if p.returncode == 0 else (p.stderr.strip()[:300] or "push failed")
+        if p.returncode != 0:
+            return p.stderr.strip()[:300] or "push failed"
+        git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        return None
 
     # -- state --------------------------------------------------------------
     def load(self) -> dict | None:
