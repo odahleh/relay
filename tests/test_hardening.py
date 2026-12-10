@@ -26,6 +26,24 @@ def begin(world, **kw):
     sh(world.b, "git", "switch", "-q", "feature/x")  # start pushed the branch, so bob can check it out already
 
 
+def test_losing_a_race_does_not_wedge_the_clone(world):
+    begin(world)
+    world.as_("alice").handoff("your go", "bob")
+    bob = world.as_("bob")
+    bob._load()  # bob's copy of the log is current...
+    world.as_("alice").pickup(force=True)  # ...then alice grabs the seat back at the same moment
+    world.as_("bob")
+    state = bob.store.load()
+    state.update(driver="bob", stretch=state["stretch"] + 1)  # what bob's simultaneous pickup would have written
+    bob.store.save(state)
+    with pytest.raises(RelayError, match="got there first"):
+        err = bob.store.commit("relay: pickup by bob", push=True)
+        raise RelayError(err or "")
+    assert "Driver: @alice" in world.as_("bob").status()  # works again straight away, and alice's pickup stands
+    with pytest.raises(RelayError, match="@alice is driving"):
+        world.as_("bob").pickup()
+
+
 def test_branch_names_do_not_collide():
     assert safe_name("exp/a-c") != safe_name("exp__a-c")
 

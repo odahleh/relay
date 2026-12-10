@@ -165,10 +165,14 @@ class Store:
             return  # not pushed yet, or offline
         p = git(self.wt, "rebase", "-q", "--autostash", self._remote_ref, check=False)
         if p.returncode != 0:
+            # Someone else changed the relay at the same moment and got there first. Their version
+            # stands; drop mine so this clone is not left stuck on a conflict nobody can see.
             git(self.wt, "rebase", "--abort", check=False)
+            git(self.wt, "reset", "-q", "--hard", self._remote_ref, check=False)
+            git(self.wt, "clean", "-fdq", check=False)
             raise RelayError(
-                "The relay log changed on the remote in a way that conflicts with local "
-                "changes (two people driving at once?). Resolve in " + str(self.wt)
+                "A teammate changed this relay at the same moment and got there first, so your last relay "
+                "action was NOT saved. Call pickup to see where things stand before doing anything else."
             )
 
     def commit(self, message: str, push: bool = False) -> str | None:
