@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,7 @@ def fmt(n: float | int | None) -> str:
 
 
 MAX_SUMMARY, MAX_NOTES, MAX_SAY, MAX_GOAL = 500, 6000, 4000, 2000
+DEFAULT_QUANTUM = 400_000  # a turn's size when nobody chose one: a few steps of real work, small next to a cold pickup
 
 
 def clean(text: str | None, limit: int) -> str:
@@ -118,7 +120,9 @@ class Relay:
         if quantum:
             frac = usage["units"] / quantum
             line = f"Turn: {frac:.0%} of the quantum ({fmt(usage['units'])} of {fmt(quantum)} units)."
-            if frac >= 1:
+            if frac >= 1 and not self._next_in_rotation(state):
+                line += " The turn is used up, but nobody else has joined this relay yet: keep working. You will be told when someone can take over."
+            elif frac >= 1:
                 line += " QUANTUM REACHED: call end(outcome='handoff') now so the next person's agent takes over."
             parts.append(line)
         budget = state["people"].get(self.me, {}).get("budget")
@@ -263,6 +267,20 @@ class Relay:
         state = self.store.load()
         if not state:
             raise RelayError(f"No relay found for branch `{self.repo.branch}`. Call the relay `start` tool to begin one.")
+        if state.get("open") and state.get("driver") == self.me:
+            # Listeners announce themselves with a file; the driver, who alone writes the state, lets them in.
+            rows = []
+            for p in (self.store.wt / "joins").glob("*.json"):
+                try:
+                    rows.append(json.loads(p.read_text()))
+                except ValueError:
+                    pass
+            for row in sorted(rows, key=lambda x: x.get("ts", "")):
+                who = row.get("login")
+                if who and who not in state["rotation"]:
+                    state["rotation"].append(who)
+                    if who not in state["members"]:
+                        state["members"].append(who)
         return state
 
     # -- operations ---------------------------------------------------------
@@ -270,16 +288,25 @@ class Relay:
         r = self.repo
         if not r.branch:
             raise RelayError("HEAD is detached. Check out a feature branch first.")
-        if r.is_default_branch():
-            raise RelayError(
-                f"`{r.branch}` is the default branch. A relay commits checkpoints to the current "
-                "branch, so create a feature branch first (git switch -c <name>) and call `start` again."
-            )
         goal = clean(goal, MAX_GOAL)
         if not goal:
             raise RelayError("Give the relay a goal: what is the task?")
-        if quantum_units is not None and quantum_units <= 0:
-            raise RelayError("quantum_units must be a positive number of units (or omit it for manual handoffs).")
+        if quantum_units is not None and quantum_units < 0:
+            raise RelayError("quantum_units must not be negative. Omit it for the default turn size; 0 means manual handoffs only.")
+        made_branch = None
+        if r.is_default_branch():
+            # A relay commits checkpoints to its branch, so it never runs on the default one: make a branch for it.
+            slug = re.sub(r"[^a-z0-9]+", "-", goal.lower()).strip("-")[:40].strip("-") or "task"
+            made_branch = f"relay/{slug}"
+            n = 1
+            while git(r.top, "rev-parse", "-q", "--verify", f"refs/heads/{made_branch}", check=False).returncode == 0:
+                n += 1
+                made_branch = f"relay/{slug}-{n}"
+            git(r.top, "switch", "-q", "-c", made_branch)
+            self.__init__(str(r.top), self._resolve)
+            r = self.repo
+        if quantum_units is None:
+            quantum_units = DEFAULT_QUANTUM
         if budget_units is not None and budget_units <= 0:
             raise RelayError("budget_units must be a positive number of units (or omit it for no budget).")
         kind, number = parse_thread_arg(thread)
@@ -289,8 +316,7 @@ class Relay:
             raise RelayError("A relay already exists on this branch. Call `pickup` to join it.")
         others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
         rotation = [self.me, *dict.fromkeys(others)]
-        if quantum_units and len(rotation) < 2:
-            raise RelayError("Round robin needs at least one teammate: pass their login(s) in teammates.")
+        is_open = not others  # nobody named: whoever runs `relay listen` in this repository joins the rotation
         members = sorted(rotation)
         state = {
             "version": 1, "goal": goal, "branch": r.branch, "created_at": now_iso(),
@@ -298,7 +324,7 @@ class Relay:
             "people": {self.me: {"budget": budget_units, "spent": 0}},
             "members": members, "thread": {"kind": "local"},
             "mode": "round_robin" if quantum_units else "manual", "quantum": quantum_units or None,
-            "rotation": rotation, "status": "active", "handoff_at": None,
+            "rotation": rotation, "open": is_open, "status": "active", "handoff_at": None,
             "checkpoints": [], "handoffs": [], "inbox_cursor": 0,
             "stats": {"events": 0, "raw_chars": 0, "stored_chars": 0},
         }
@@ -324,9 +350,14 @@ class Relay:
             git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
         out = [
             f"Relay started on `{r.branch}`. You (@{self.me}) are driving, stretch 1.",
+            *([f"You were on the default branch, so the new branch `{made_branch}` was created for this relay."] if made_branch else []),
             *(
                 [f"Round robin: each turn is {fmt(quantum_units)} units, order " + " → ".join("@" + x for x in rotation) + "."]
-                if quantum_units else []
+                if quantum_units and not is_open else []
+            ),
+            *(
+                [f"Open relay: teammates running `relay listen` in this repository join by themselves and take turns of {fmt(quantum_units)} units."]
+                if quantum_units and is_open else []
             ),
             f"Thread: {self._thread(state).describe()}",
             self.budget_status(state)[0],
@@ -780,7 +811,10 @@ class Relay:
             f"Driver: {driver} · stretch {state['stretch']} · you are @{self.me}",
             *([f"State: {state['status']}"] if state.get("status", "active") != "active" else []),
             *(
-                [f"Round robin: {fmt(state['quantum'])} units per turn, order " + " → ".join("@" + x for x in state.get("rotation", []))]
+                [
+                    f"Round robin: {fmt(state['quantum'])} units per turn, order " + " → ".join("@" + x for x in state.get("rotation", []))
+                    + (" (open: anyone running `relay listen` here joins)" if state.get("open") else "")
+                ]
                 if state.get("quantum") else []
             ),
             f"Thread: {self._thread(state).describe()}",

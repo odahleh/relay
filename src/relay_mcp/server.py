@@ -18,12 +18,11 @@ each person's agent drives for a turn (paying from that person's usage), then ha
 off. The full session log lives on a git branch, so nothing is lost between people. \
 It has five tools: start, pickup, checkpoint, end, recall.
 
-Starting: when the user asks to start a relay, make sure you are on a feature branch, \
-then call start. Ask the user (if they did not say) for the goal, who the teammates \
-are, and where updates should go: an existing issue / pull request number, a new GitHub \
-issue, or the local thread. For a hands-free round robin, set quantum_units: the size of \
-each person's turn. Choose a size plausible for the task (small fix: about 200k; a \
-feature: about 1M; a large change: 3M or more) unless the user gives one.
+Starting: when the user asks to start a relay, call start with the goal. That is all it \
+needs: do not ask the user about teammates, turn sizes, branches or budgets. Teammates \
+running `relay listen` in the repository join by themselves, turns have a default size, \
+and a branch is made if you are on the default one. Pass teammates, quantum_units or \
+thread (an issue / pull request number for updates) only if the user gave them.
 
 Picking up: when asked to pick up / continue / join a relay, check out its branch, call \
 pickup, read what it returns, then continue the task. Do not re-explore what the log and \
@@ -85,10 +84,11 @@ def start(
     """Start a relay on the current feature branch; you become the driver.
 
     goal: what the task is, in a sentence or two.
-    teammates: GitHub logins of the other people, in turn order. They may steer the agent through the thread.
-    quantum_units: turn size for round robin, in input-token equivalents. When a turn reaches it, the agent
-      hands off to the next person, whose `relay listen` picks up automatically. Pick a size plausible for the
-      task (roughly 200k for a small fix, 1M for a feature, 3M+ for a large change). Omit for manual handoffs.
+    Only the goal is needed. Everything else has a default; pass it only if the user asked for it.
+    teammates: GitHub logins, in turn order, to limit the relay to those people. Omit for an open relay:
+      anyone running `relay listen` in this repository joins the rotation by themselves.
+    quantum_units: turn size in input-token equivalents. When a turn reaches it, the agent hands off to the
+      next person, whose listener picks up automatically. Omit for the default; 0 means people hand off by hand.
     thread: where progress is posted and teammates reply: an existing issue or pull request number ("42"),
       "new" to open a GitHub issue, or "local" to keep the thread in git (teammates use the `relay` CLI).
     budget_units: optional cap on what this user spends on the whole relay.

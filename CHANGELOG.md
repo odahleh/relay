@@ -13,6 +13,7 @@ From the first run with two people on two accounts.
 - Checkpoint commits use the summary as the subject, with a `Relay-Checkpoint` trailer (#8).
 - `relay listen --on-event CMD` and `.git/relay/listen/events.log` (#9).
 - Nobody steps in for a turn they just handed off (#10).
+- Open relays: `start` needs only a goal. Listeners in the repository join by themselves, turns default to 400k units, and a branch is made when you start from the default one.
 
 ## 0.1.0 (2026-12-09)
 

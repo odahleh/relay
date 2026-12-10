@@ -39,15 +39,11 @@ The first line registers the server for you in this project only. The second add
 relay listen
 ```
 
-**3. One person starts**, on a feature branch, by telling their agent:
+**3. One person starts** by telling their agent:
 
-```sh
-git switch -c feature/faster-search
-```
+> Start a relay: make search results load in under 200 ms.
 
-> Start a relay: make search results load in under 200 ms. Round robin with @bob and @cara. Post updates on PR 42.
-
-The agent picks a turn size that suits the task, or give one: "turns of 1.5M units". Nobody has to say go after that.
+That is all. Relay makes a branch, everyone with a listener running joins by themselves, and they take turns. Nobody names teammates, sets a turn size or says go.
 
 When a turn is used up, the agent hands off and the next person's listener picks up on their account. It stops when the task is finished or it needs a human, and asks in the thread.
 

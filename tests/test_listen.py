@@ -183,3 +183,44 @@ def test_quiet_driver_is_taken_over(world, monkeypatch):
     n, said = listen_as(world, monkeypatch, "bob", "finish")
     assert n == 1 and "stashed leftovers" in said[0]
     assert state_of(world)["status"] == "done"
+
+
+def test_open_relay_needs_only_a_goal(world, monkeypatch):
+    import relay_mcp.core as core
+
+    monkeypatch.setattr(core, "DEFAULT_QUANTUM", 3000)
+    ta = Transcript(world.tmp / "alice.jsonl")
+    out = world.as_("alice", ta).start("Ship it")  # on main, no names, no turn size, no branch
+    assert "Open relay" in out and "new branch `relay/ship-it`" in out
+    branch = "relay/ship-it"
+    state = lambda: json.loads(sh(world.remote, "git", "show", f"relay-log/{branch}:state.json"))
+    assert state()["open"] and state()["rotation"] == ["alice"] and state()["quantum"] == 3000
+
+    ta.say("worked", USAGE)  # past the turn size, but alone
+    out = world.as_("alice", ta).checkpoint("first step")
+    assert "nobody else has joined this relay yet: keep working" in out and "QUANTUM REACHED" not in out
+
+    n, said = listen_as(world, monkeypatch, "bob", "work-handoff")  # bob only runs a listener
+    assert n == 0 and "joined this open relay as @bob" in said[0]
+    assert listen_as(world, monkeypatch, "bob", "work-handoff") == (0, [])  # asks once
+    assert listen_as(world, monkeypatch, "bob", "work-handoff", named_only=True) == (0, [])
+
+    ta.say("worked more", USAGE)
+    out = world.as_("alice", ta).checkpoint("second step")
+    assert "QUANTUM REACHED" in out and state()["rotation"] == ["alice", "bob"]
+    assert "@bob is next" in world.as_("alice", ta).handoff("your turn")
+
+    n, said = listen_as(world, monkeypatch, "bob", "work-handoff")
+    assert n == 1 and "it is your turn" in said[0]
+    assert state()["next"] == "alice" and "turn by bob" in sh(world.remote, "git", "show", f"{branch}:app.py")
+
+
+def test_open_relay_with_nobody_driving_goes_to_the_first_listener(world, monkeypatch):
+    ta = Transcript(world.tmp / "alice.jsonl")
+    world.as_("alice", ta).start("Ship it")
+    world.as_("alice", ta).handoff("I have to go; whoever is around, carry on")  # nobody has joined yet
+    st = json.loads(sh(world.remote, "git", "show", "relay-log/relay/ship-it:state.json"))
+    assert st["driver"] is None and st["next"] is None
+    n, said = listen_as(world, monkeypatch, "bob", "finish")
+    assert n == 1 and "open and nobody is driving" in said[0]
+    assert json.loads(sh(world.remote, "git", "show", "relay-log/relay/ship-it:state.json"))["status"] == "done"

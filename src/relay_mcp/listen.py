@@ -64,6 +64,7 @@ class Options:
     stale: int = 1800  # seconds without a checkpoint before a driver counts as gone
     cooldown: int = 3600  # seconds to sit out after hitting a usage limit
     on_event: str = ""  # shell command run for every event, with the event as JSON on stdin
+    named_only: bool = False  # do not join open relays; only take turns in relays that name me
 
 
 def remote_states(repo: Repo) -> dict[str, dict]:
@@ -107,6 +108,8 @@ def my_turn(state: dict, me: str, now: float, grace: int, stale: int = 1800) -> 
     nxt = state.get("next")
     if nxt == me:
         return "it is your turn"
+    if state.get("open") and not nxt:
+        return "the relay is open and nobody is driving"
     if me not in rot:
         return None
     if not nxt or nxt not in rot:
@@ -225,6 +228,33 @@ def send_pending(repo: Repo, emit) -> None:
     _last_post_errors[key] = errors[0] if errors else ""
 
 
+def join(repo: Repo, branch: str, me: str) -> bool:
+    """Announce myself on an open relay: one small file on its log branch, written without a checkout."""
+    ref = LOG_REF + branch
+    if git(repo.top, "cat-file", "-e", f"{ref}:joins/{me}.json", check=False).returncode == 0:
+        return False  # already asked
+    repo.relay_dir.mkdir(parents=True, exist_ok=True)
+    index = repo.relay_dir / "join.index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+
+    def g(*args, input=None):
+        p = subprocess.run(["git", *args], cwd=str(repo.top), env=env, input=input, capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RelayError(f"could not join: {(p.stderr or p.stdout).strip()[:200]}")
+        return p.stdout.strip()
+
+    try:
+        index.unlink(missing_ok=True)
+        g("read-tree", ref)
+        blob = g("hash-object", "-w", "--stdin", input=json.dumps({"login": me, "ts": now_iso()}) + "\n")
+        g("update-index", "--add", "--cacheinfo", f"100644,{blob},joins/{me}.json")
+        commit = g("-c", "commit.gpgsign=false", "commit-tree", g("write-tree"), "-p", ref, "-m", f"relay: {me} joins")
+        g("push", "-q", "origin", f"{commit}:refs/heads/relay-log/{branch}")  # refused if the log moved; the next poll retries
+    finally:
+        index.unlink(missing_ok=True)
+    return True
+
+
 def run_once(repo: Repo, opts: Options, say=print) -> int:
     """Look at every relay once; act on those waiting for me. Returns how many runs were started."""
     me = repo.me()
@@ -240,6 +270,12 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
         mine = state.get("driver") == me
         try:
             reason, resume = None, False
+            if (
+                state.get("open") and not opts.named_only and status == "active" and repo.has_remote
+                and state.get("driver") and me not in (state.get("rotation") or [])
+            ):
+                if join(repo, branch, me):
+                    emit("joined", branch, f"joined this open relay as @{me}; a turn comes when the current one ends")
             if status == "parked":
                 if state.get("next") == me and Relay(str(workdir(repo, branch)), resolve=False).has_unread():
                     reason = "a teammate answered the parked question"

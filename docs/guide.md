@@ -2,6 +2,19 @@
 
 Everything beyond the [quickstart](../README.md#quickstart).
 
+## Starting
+
+Only the goal is needed. The rest has defaults, and you can say otherwise in the same sentence:
+
+| Default | To change it, add |
+| --- | --- |
+| Open: anyone running `relay listen` in the repository joins the rotation | "with @bob and @cara" to limit it to them |
+| Turns of 400k units | "turns of 1.5M units", or "manual handoffs" for none |
+| Updates kept in git (`relay status`, `relay say`) | "post updates on PR 42", or "open an issue for it" |
+| A new `relay/<goal>` branch if you are on the default branch | start from the branch you want |
+
+Someone who joins an open relay gets a turn when the current one ends. `relay listen --named-only` opts a listener out of open relays.
+
 ## How a turn goes
 
 ```mermaid

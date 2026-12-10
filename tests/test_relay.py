@@ -96,9 +96,11 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def test_refuses_default_branch(world):
-    with pytest.raises(RelayError, match="default branch"):
-        world.as_("alice").start("do a thing")
+def test_start_on_the_default_branch_makes_a_branch(world):
+    out = world.as_("alice").start("Make the search fast!")
+    assert "new branch `relay/make-the-search-fast` was created" in out
+    assert sh(world.a, "git", "branch", "--show-current").strip() == "relay/make-the-search-fast"
+    assert "relay/make-the-search-fast" in sh(world.remote, "git", "branch", "--list")  # teammates can fetch it
 
 
 def test_scrub():
