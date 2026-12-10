@@ -107,18 +107,34 @@ def _has(tool: str) -> bool:
     return which(tool) is not None
 
 
+def safe_name(branch: str) -> str:
+    """A directory name for a branch: readable, and unique even for `a/b` versus `a__b`."""
+    import hashlib
+
+    return re.sub(r"[^A-Za-z0-9_.\-]+", "__", branch) + "-" + hashlib.sha1(branch.encode()).hexdigest()[:6]
+
+
 class Store:
     def __init__(self, repo: Repo):
         self.repo = repo
         self.lb = f"relay-log/{repo.branch}"
-        self.wt = repo.relay_dir / "wt" / re.sub(r"[^A-Za-z0-9_.\-]+", "__", repo.branch)
+        self.wt = repo.relay_dir / "wt" / safe_name(repo.branch)
         self._remote_ref = f"refs/remotes/origin/{self.lb}"
 
     # -- worktree -----------------------------------------------------------
     def ensure(self, create: bool = False) -> None:
         r = self.repo
+        if not r.branch:
+            raise RelayError("You are on a detached HEAD. Check out the relay's branch first.")
         if (self.wt / ".git").exists():
             return
+        old = self.wt.parent / re.sub(r"[^A-Za-z0-9_.\-]+", "__", r.branch)  # the name used before 0.2
+        if (old / ".git").exists():
+            p = git(old, "branch", "--show-current", check=False)
+            if p.stdout.strip() == self.lb:
+                git(r.top, "worktree", "move", old, self.wt, check=False)
+                if (self.wt / ".git").exists():
+                    return
         git(r.top, "worktree", "prune", check=False)
         if r.has_remote:
             git(r.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)

@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .core import Relay
 from .gitutil import RelayError, git, now_iso, parse_ts
-from .store import Repo
+from .store import Repo, safe_name
 
 PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
@@ -128,7 +128,7 @@ def workdir(repo: Repo, branch: str) -> Path:
     # Outside .git: agents (rightly) refuse to edit files that live under it.
     home = Path(os.environ.get("RELAY_HOME") or Path.home() / ".relay")
     tag = hashlib.sha1(str(repo.common).encode()).hexdigest()[:8]
-    path = home / "work" / f"{repo.top.name}-{tag}" / re.sub(r"[^A-Za-z0-9_.\-]+", "__", branch)
+    path = home / "work" / f"{repo.top.name}-{tag}" / safe_name(branch)
     git(repo.top, "worktree", "prune", check=False)
     if repo.has_remote:
         git(repo.top, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
@@ -237,7 +237,7 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
         if not resume:
             info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
         repo.save_local(loc)
-        log_path = repo.relay_dir / "listen" / (re.sub(r"[^A-Za-z0-9_.\-]+", "__", branch) + ".log")
+        log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
         say(f"[{branch}] {reason}: starting an agent as @{me} in {wd} (log: {log_path})")
         prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
         log_from = log_path.stat().st_size if log_path.exists() else 0
