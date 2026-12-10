@@ -264,6 +264,8 @@ class Relay:
         err = self.store.commit(f"relay: start by {self.me}", push=True)
         if err:
             warnings.append(f"Log not pushed yet ({err}); it will be retried at the next checkpoint.")
+        if r.has_remote:  # so teammates can check the branch out before the first checkpoint
+            git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
         out = [
             f"Relay started on `{r.branch}`. You (@{self.me}) are driving, stretch 1.",
             *(
