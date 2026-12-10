@@ -1,0 +1,24 @@
+name: Bug report
+description: Something did not work
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What you ran
+      description: The prompt you gave your agent, or the `relay` command.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Output
+      description: "`relay status`, the tool's error text, or the listener log from `.git/relay/listen/`. Remove anything private."
+      render: text
+  - type: input
+    attributes:
+      label: Versions
+      description: "`relay --version`, your agent (e.g. Claude Code 2.1), OS"
