@@ -27,7 +27,7 @@ feature: 1M to 2M; a large change: 3M or more) unless the user gives one.
 
 Picking up: when asked to pick up / continue / join a relay, check out its branch, call \
 pickup, read what it returns, then continue the task. Do not re-explore what the log and \
-cached findings already answer. Calling pickup while you are already driving just shows \
+cached findings already answer. If it says the relay was handed to someone else, stop. Calling pickup while you are already driving just shows \
 the current state.
 
 While you are driving:

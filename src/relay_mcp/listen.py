@@ -37,8 +37,8 @@ PICKUP_PROMPT = (
 )
 TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
     "Call the relay pickup tool,",
-    "The previous driver went quiet mid-turn, so call the relay pickup tool with force=true; you continue "
-    "from their last checkpoint and anything they did after it is lost. Then",
+    "The person whose turn it was is not responding, so call the relay pickup tool with force=true; you "
+    "continue from the last checkpoint, and anything done after it is lost. Then",
 )
 # What an agent prints when the account has no usage left. Only checked on a failed run.
 LIMIT_RE = re.compile(r"usage limit|rate limit|hit your limit|limit reached|rate_limit_error|out of extra usage", re.I)
@@ -201,7 +201,8 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
                 reason = my_turn(state, me, time.time(), opts.grace, opts.stale)
             if not reason:
                 continue
-            takeover = bool(state.get("driver")) and not mine
+            # Taking a seat that is not mine by right (a quiet driver, or someone who never picked up) is forced.
+            takeover = not mine and status != "parked" and state.get("next") != me
             wd = workdir(repo, branch)
             # Uncommitted changes are expected when continuing my own unattended turn.
             if not resume and git(wd, "status", "--porcelain").stdout.strip():
@@ -221,7 +222,7 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
                     if status != "parked":
                         relay = Relay(str(wd))
                         if not mine:
-                            relay.pickup()
+                            relay.pickup(force=takeover)
                         relay.park(
                             "The unattended agent ran repeatedly without making progress, so it was stopped. "
                             "A human should take a look. Reply here to let the relay continue."

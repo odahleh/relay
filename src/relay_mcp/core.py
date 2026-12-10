@@ -211,6 +211,13 @@ class Relay:
 
     def _require_driver(self, state: dict) -> None:
         if state.get("driver") != self.me:
+            if state.get("status") == "done":
+                raise RelayError("This relay is finished. There is nothing more to do on it.")
+            if not state.get("driver") and state.get("next") and state["next"] != self.me:
+                raise RelayError(
+                    f"You (@{self.me}) are not driving: this relay is waiting for @{state['next']}. "
+                    "Stop working on this task."
+                )
             who = f"@{state['driver']} is" if state.get("driver") else "nobody is"
             if state.get("driver") and self._lb().get("started_at"):
                 raise RelayError(
@@ -314,6 +321,12 @@ class Relay:
             )
         if state.get("status") == "done" and not force:
             raise RelayError("This relay is finished. Nothing to pick up (force=true reopens it).")
+        waiting_for = state.get("next") if not driver else None
+        if waiting_for and waiting_for != self.me and not force:
+            raise RelayError(
+                f"This relay was handed to @{waiting_for}, not to you (@{self.me}). "
+                "If they are unreachable, call pickup with force=true."
+            )
         warnings: list[str] = []
         if r.has_remote:
             if r.dirty():
@@ -342,7 +355,12 @@ class Relay:
             if state.get("rotation") is not None and self.me not in state["rotation"]:
                 state["rotation"].append(self.me)
             self._open_stretch(state)
-            verb = f"took over from @{driver}, who went quiet mid-turn" if driver and driver != self.me else "picked up the relay"
+            if driver and driver != self.me:
+                verb = f"took over from @{driver}, who went quiet mid-turn"
+            elif waiting_for and waiting_for != self.me:
+                verb = f"stepped in for @{waiting_for}"
+            else:
+                verb = "picked up the relay"
             self._post(state, f"**@{self.me} {verb}** (stretch {state['stretch']}).", warnings)
         context = self._context(state, trail_tokens, warnings)
         self.store.save(state)

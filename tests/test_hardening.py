@@ -39,6 +39,19 @@ def test_start_validates_input(world):
         world.as_("alice").handoff("")
 
 
+def test_seat_is_reserved_for_whoever_it_was_handed_to(world):
+    begin(world)
+    world.as_("alice").handoff("your go", "bob")
+    with pytest.raises(RelayError, match="handed to @bob"):
+        world.as_("alice").pickup()  # the agent that just handed off must not drift back in
+    with pytest.raises(RelayError, match="waiting for @bob"):
+        world.as_("alice").checkpoint("still going")
+    world.as_("bob").pickup()
+    world.as_("bob").finish("done")
+    with pytest.raises(RelayError, match="finished"):
+        world.as_("bob").checkpoint("more")
+
+
 def test_losing_a_race_does_not_wedge_the_clone(world):
     begin(world)
     world.as_("alice").handoff("your go", "bob")
