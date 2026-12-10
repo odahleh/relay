@@ -437,8 +437,17 @@ class Relay:
         if r.has_remote:
             p = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
             pushed = p.returncode == 0
+            if not pushed:  # usually: someone pushed to the branch behind the relay's back
+                if git(r.top, "pull", "-q", "--rebase", "--autostash", "origin", r.branch, check=False).returncode == 0:
+                    pushed = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False).returncode == 0
+                    code_sha = r.head()
+                else:
+                    git(r.top, "rebase", "--abort", check=False)
             if not pushed:
-                warnings.append(f"Code was NOT pushed: {p.stderr.strip()[:300]}")
+                warnings.append(
+                    f"Code was NOT pushed: `{r.branch}` on the remote has changes that conflict with yours. "
+                    f"Run `git pull --rebase origin {r.branch}`, resolve the conflicts, then checkpoint again."
+                )
         n_events = self._ingest(state)
         spent, usage = self.spent()
         if spent is not None:
@@ -485,6 +494,16 @@ class Relay:
             raise RelayError("Give notes: the state of the task, a summary, or the question for a human.")
         cp = self._checkpoint(state, summary, notes, True, warnings)
         budget_line, _ = self.budget_status(state)
+        if cp.get("code_pushed") is False and kind != "park":
+            # Handing off code nobody else can fetch would strand the next person.
+            self.store.save(state)
+            self.store.commit(f"relay: checkpoint {cp['n']} by {self.me}", push=True)
+            return "\n".join([
+                "NOT ENDED: your code could not be pushed, so the next person could not continue from it. "
+                "You are still driving.",
+                *[f"- {w}" for w in warnings],
+                "Fix that and call end again. If you cannot, call end with outcome='needs_human' and explain.",
+            ])
         if nxt and nxt not in state["members"]:
             state["members"].append(nxt)
         sha = cp["code_sha"][:7]

@@ -96,6 +96,32 @@ def test_only_members_steer_and_messages_survive_a_handoff(world, monkeypatch):
     assert "one more thing before you go" in world.as_("bob").pickup()  # ...so bob gets it
 
 
+def test_handoff_waits_for_code_that_cannot_be_pushed(world):
+    begin(world)
+    # Someone pushes to the branch behind the relay's back. No conflict: relay rebases and carries on.
+    (world.b / "other.txt").write_text("unrelated\n")
+    sh(world.b, "git", "add", "-A")
+    sh(world.b, "git", "commit", "-q", "-m", "side change")
+    sh(world.b, "git", "push", "-q", "origin", "feature/x")
+    (world.a / "app.py").write_text("def price():\n    return 2\n")
+    out = world.as_("alice").checkpoint("price is 2")
+    assert "NOT pushed" not in out
+    assert "return 2" in sh(world.remote, "git", "show", "feature/x:app.py")
+
+    # Now a real conflict.
+    sh(world.b, "git", "pull", "-q", "origin", "feature/x")
+    (world.b / "app.py").write_text("def price():\n    return 99\n")
+    sh(world.b, "git", "commit", "-q", "-am", "conflicting change")
+    sh(world.b, "git", "push", "-q", "origin", "feature/x")
+    (world.a / "app.py").write_text("def price():\n    return 3\n")
+    out = world.as_("alice").handoff("price is 3", "bob")
+    assert out.startswith("NOT ENDED") and "git pull --rebase origin feature/x" in out
+    st = remote_state(world)
+    assert st["driver"] == "alice" and st["status"] == "active"
+    world.as_("alice").park("the branch has a conflict I cannot resolve")
+    assert remote_state(world)["status"] == "parked"  # asking for help is still possible
+
+
 def test_branch_names_do_not_collide():
     assert safe_name("exp/a-c") != safe_name("exp__a-c")
 
