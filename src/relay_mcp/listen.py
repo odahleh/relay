@@ -40,6 +40,7 @@ TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
     "The person whose turn it was is not responding, so call the relay pickup tool with force=true; you "
     "continue from the last checkpoint, and anything done after it is lost. Then",
 )
+UNTRUSTED = "this workspace has not been trusted"
 # What an agent prints when the account has no usage left. Only checked on a failed run.
 LIMIT_RE = re.compile(r"usage limit|rate limit|hit your limit|limit reached|rate_limit_error|out of extra usage", re.I)
 RESUME_PROMPT = (
@@ -246,10 +247,19 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
         started += 1
         after = remote_states(repo).get(branch, {})
         holding = after.get("driver") == me or (not after.get("driver") and after.get("next") == me)
+        with log_path.open(errors="replace") as f:
+            f.seek(log_from)
+            output = f.read()
+        if UNTRUSTED in output and not info.get("warned_trust"):
+            say(
+                f"[{branch}] note: Claude Code ignored this project's allowed commands because you have not "
+                f"trusted the folder. Open Claude Code once in {repo.top} and accept the prompt, or pass "
+                "--claude-args \"--allowedTools '…'\"."
+            )
+            loc.setdefault("listen", {})[branch] = {**info, "warned_trust": True}
+            repo.save_local(loc)
         if code != 0 and holding and after.get("status", "active") == "active":
-            with log_path.open(errors="replace") as f:
-                f.seek(log_from)
-                tail = f.read()[-3000:]
+            tail = output[-3000:]
             if LIMIT_RE.search(tail):
                 try:
                     out = Relay(str(wd)).pass_turn("hit their usage limit", opts.cooldown)
@@ -257,12 +267,19 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
                     after = remote_states(repo).get(branch, {})
                 except RelayError as e:
                     say(f"[{branch}] @{me} hit a usage limit, but the turn could not be passed: {e}")
+        if dedicated(wd) and after.get("driver") != me and not git(wd, "status", "--porcelain", check=False).stdout.strip():
+            # Free the branch so the person can check it out themselves; the next run makes a new one.
+            git(repo.top, "worktree", "remove", wd, check=False)
         who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
         say(f"[{branch}] agent exited ({code}); relay is {after.get('status', 'active')}, {who}")
     return started
 
 
-def listen(opts: Options, once: bool = False, say=print) -> int:
+def _say(message: str) -> None:
+    print(message, flush=True)  # visible at once even when piped to a file
+
+
+def listen(opts: Options, once: bool = False, say=_say) -> int:
     repo = Repo()
     lock = repo.relay_dir / "listen.lock"
     repo.relay_dir.mkdir(parents=True, exist_ok=True)

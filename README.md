@@ -103,7 +103,7 @@ flowchart LR
 ```
 
 1. The driving agent works and checkpoints. At the first checkpoint after its turn reaches the quantum, it hands off to the next person in the rotation. A turn is never cut off mid-step.
-2. That person's listener notices and starts an agent on **their** account, in a separate worktree under `~/.relay/work/`, so their own checkout is not touched.
+2. That person's listener notices and starts an agent on **their** account. It runs in a separate worktree under `~/.relay/work/`, so their own checkout is not touched; if they already have the relay's branch checked out and clean, it runs there.
 3. That agent loads the goal, the handoff notes, every checkpoint, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
 
 ### What keeps it moving
@@ -130,7 +130,7 @@ It runs with Claude Code's `acceptEdits` mode plus the relay tools, and whatever
 { "permissions": { "allow": ["Bash(npm test:*)", "Bash(npm run lint)"] } }
 ```
 
-Or pass flags through: `relay listen --permission-mode … --claude-args "…"`. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
+Claude Code only honours that file in a folder you have trusted, so open Claude Code in your clone once and accept the prompt; the listener tells you if the rules were ignored. Or pass flags through, for example `relay listen --claude-args "--allowedTools 'Bash(npm test:*)'"`. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
 
 ## More
 
