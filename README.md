@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <img src="assets/hero-light.svg" width="880" alt="relay: one thread of work, scheduled across three teammates' accounts like a thread across CPU cores, with a context switch at each handoff.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/odahleh/relay/main/assets/hero-dark.svg">
+  <img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/hero-light.svg" width="880" alt="relay: one thread of work, scheduled across three teammates' accounts like a thread across CPU cores, with a context switch at each handoff.">
 </picture>
 
 <p>
@@ -24,7 +24,8 @@
   <a href="#what-keeps-it-moving">What keeps it moving</a> ·
   <a href="#tools">Tools</a> ·
   <a href="#limits">Limits</a> ·
-  <a href="docs/design.md">Design notes</a>
+  <a href="docs/design.md">Design notes</a> ·
+  <a href="SECURITY.md">Security</a>
 </p>
 
 </div>
@@ -36,8 +37,8 @@ You and a teammate both watch your weekly usage. One agent should do the job, bu
 <div align="center">
 <br>
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/thread-dark.svg">
-  <img src="assets/thread-light.svg" width="880" alt="Trace of one task: start, checkpoints, a teammate's message, yields from alice to bob to cara, and a clean exit.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/odahleh/relay/main/assets/thread-dark.svg">
+  <img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/thread-light.svg" width="880" alt="Trace of one task: start, checkpoints, a teammate's message, yields from alice to bob to cara, and a clean exit.">
 </picture>
 <br>
 <sub>Illustration. Each line is a comment relay posts in the issue or pull request you already use; reply there to steer.</sub>
@@ -68,6 +69,16 @@ The agent runs all of this itself, through an [MCP](https://modelcontextprotocol
 
 > [!NOTE]
 > Early release (v0.1). It works end to end with Claude Code, and hands-free mode has only run two small real tasks, both on one account. Read [Limits](#limits) before using it on anything important.
+
+## What it writes, and where
+
+Relay has no server; everything goes into your own repository and its remote.
+
+- **Your code:** each checkpoint commits the whole working copy to the feature branch and pushes it. Keep secrets and junk in `.gitignore`.
+- **The agent's conversation:** pushed to a separate `relay-log/<branch>` branch. Anyone who can read the repository can read it. Secrets are redacted on a best-effort basis.
+- **Progress:** posted as you to the issue or pull request you pick, or kept in git.
+
+More in [SECURITY.md](SECURITY.md).
 
 ## Quickstart
 
@@ -239,7 +250,7 @@ Five tools, so the relay itself costs little context. People use the `relay` com
 uv run pytest
 ```
 
-Design notes: [docs/design.md](docs/design.md). Issues and ideas welcome.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the design notes in [docs/design.md](docs/design.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
