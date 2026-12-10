@@ -147,7 +147,9 @@ def test_full_relay_between_two_people(world):
     out = world.as_("alice", ta).checkpoint("price() returns 2", notes="patching the caller broke cart totals; don't")
     assert "Checkpoint 1 saved" in out and "OVER BUDGET" in out  # 3 calls = 10,050 of 10,000 units
     assert sh(a, "git", "status", "--porcelain") == ""
-    assert "relay: price() returns 2" in sh(a, "git", "log", "-1", "--format=%s")
+    # The summary is the commit subject as written (#8); relay marks the commit with a trailer instead.
+    assert sh(a, "git", "log", "-1", "--format=%s%n%(trailers:key=Relay-Checkpoint,valueonly)").split()[:3] == ["price()", "returns", "2"]
+    assert sh(a, "git", "log", "-1", "--format=%(trailers:key=Relay-Checkpoint,valueonly)").strip().isdigit()
 
     # The feature branch carries no relay files; the log branch is on the remote.
     assert "segments" not in sh(a, "git", "ls-tree", "-r", "--name-only", "HEAD")

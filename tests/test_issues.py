@@ -144,6 +144,32 @@ def test_a_command_from_another_session_does_not_publish_that_session(world, mon
     assert "the relay agent's own work" in log and "private conversation" not in log
 
 
+def test_formatting_hook_is_retried_and_a_rejecting_hook_stops_the_handoff(world):  # #7, #8
+    sh(world.a, "git", "switch", "-q", "-c", "feature/x")
+    world.as_("alice").start("Do it", teammates=["bob"])
+    hook = world.a / ".git" / "hooks" / "pre-commit"
+    # Like a formatter: fixes the file, then fails the commit so you stage the fix and try again.
+    hook.write_text("#!/bin/sh\nif grep -q 'return  3' app.py; then sed -i.bak 's/return  3/return 3/' app.py; rm -f app.py.bak; exit 1; fi\n")
+    hook.chmod(0o755)
+    (world.a / "app.py").write_text("def price():\n    return  3\n")
+    out = world.as_("alice").checkpoint("pricing: price is 3")
+    assert "NOT committed" not in out
+    assert sh(world.remote, "git", "show", "feature/x:app.py").endswith("return 3\n")
+    assert sh(world.a, "git", "log", "-1", "--format=%s").strip() == "pricing: price is 3"
+
+    hook.write_text("#!/bin/sh\necho 'lint: nope' >&2\nexit 1\n")  # a hook that will not be satisfied
+    (world.a / "app.py").write_text("def price():\n    return 4\n")
+    out = world.as_("alice").handoff("price is 4", "bob")
+    assert out.startswith("NOT ENDED: your code could not be committed") and "lint: nope" in out
+    st = json.loads(sh(world.remote, "git", "show", "relay-log/feature/x:state.json"))
+    assert st["driver"] == "alice" and st["checkpoints"][-1]["code_committed"] is False
+    assert "(code NOT committed)" in world.as_("alice").status()
+    out = world.as_("alice").park("the lint hook rejects my change; what should I do?")
+    assert "Parked" in out
+    notes = json.loads(sh(world.remote, "git", "show", "relay-log/feature/x:state.json"))["handoffs"][-1]["notes"]
+    assert "could not be committed" in notes and str(world.a) in notes  # says where the work is
+
+
 def test_listener_events_go_to_a_file_and_a_command(world, monkeypatch):  # #9
     start_round_robin(world)
     monkeypatch.setenv("RELAY_USER", "bob")

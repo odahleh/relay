@@ -452,13 +452,22 @@ class Relay:
 
     def _checkpoint(self, state: dict, summary: str, notes: str, commit_code: bool, warnings: list[str]) -> dict:
         r = self.repo
+        committed = None
         if commit_code and r.dirty():
-            git(r.top, "add", "-A")
             subject = " ".join(summary.split())
             subject = subject if len(subject) <= 90 else subject[:89] + "…"
-            p = git(r.top, "commit", "-q", "-m", f"relay: {subject}", check=False)
-            if p.returncode != 0:
-                warnings.append(f"Code was NOT committed (a commit hook may have failed): {(p.stderr or p.stdout).strip()[:300]}")
+            message = f"{subject}\n\nRelay-Checkpoint: {len(state['checkpoints']) + 1}"
+            for _ in range(2):  # a formatting hook rewrites files and rejects the commit; the second try takes its fixes
+                git(r.top, "add", "-A")
+                p = git(r.top, "commit", "-q", "-m", message, check=False)
+                if p.returncode == 0 or not r.dirty():
+                    break
+            committed = not r.dirty()
+            if not committed:
+                warnings.append(
+                    "Code was NOT committed: a commit hook rejected it twice. Fix what it reports, then checkpoint "
+                    f"again. Hook output: {(p.stderr or p.stdout).strip()[:400]}"
+                )
         code_sha = r.head()
         pushed = None
         if r.has_remote:
@@ -482,7 +491,7 @@ class Relay:
         cp = {
             "n": len(state["checkpoints"]) + 1, "stretch": state["stretch"], "driver": self.me,
             "ts": now_iso(), "code_sha": code_sha, "summary": summary, "notes": notes,
-            "spent_units": spent, "events": n_events, "code_pushed": pushed,
+            "spent_units": spent, "events": n_events, "code_pushed": pushed, "code_committed": committed,
         }
         state["checkpoints"].append(cp)
         return cp
@@ -519,12 +528,15 @@ class Relay:
             raise RelayError("Give notes: the state of the task, a summary, or the question for a human.")
         cp = self._checkpoint(state, summary, notes, True, warnings)
         budget_line, _ = self.budget_status(state)
-        if cp.get("code_pushed") is False and kind != "park":
+        stuck = "committed" if cp.get("code_committed") is False else "pushed" if cp.get("code_pushed") is False else ""
+        if stuck and kind == "park":
+            notes += f"\n\n(This turn's code could not be {stuck}. It is in `{self.repo.top}` on @{self.me}'s machine.)"
+        if stuck and kind != "park":
             # Handing off code nobody else can fetch would strand the next person.
             self.store.save(state)
             self._commit(f"relay: checkpoint {cp['n']} by {self.me}", warnings)
             return "\n".join([
-                "NOT ENDED: your code could not be pushed, so the next person could not continue from it. "
+                f"NOT ENDED: your code could not be {stuck}, so the next person could not continue from it. "
                 "You are still driving.",
                 *[f"- {w}" for w in warnings],
                 "Fix that and call end again. If you cannot, call end with outcome='needs_human' and explain.",
