@@ -54,8 +54,9 @@ class LocalThread:
         """``cursor`` is the list of message ids already delivered."""
         seen = set(cursor) if isinstance(cursor, list) else set()
         rows = self._rows()
-        new = [r for r in rows if r["id"] not in seen and not r.get("bot")]
-        return new, [r["id"] for r in rows], 0
+        fresh = [r for r in rows if r["id"] not in seen and not r.get("bot")]
+        new = [r for r in fresh if r.get("author") in allowed]
+        return new, [r["id"] for r in rows], len(fresh) - len(new)
 
 
 class GitHubThread:

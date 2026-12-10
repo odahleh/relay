@@ -174,7 +174,7 @@ Bob's agent loads the goal, the handoff notes, every checkpoint, cached findings
 | `new` | Open a new GitHub issue for the relay |
 | `local` (default) | Keep the thread in git; read and write with the `relay` CLI |
 
-Only relay members (people who have driven, plus `teammates`) can steer through a GitHub thread; other commenters are ignored.
+Only relay members (people who have driven, plus `teammates`) can steer; messages from anyone else are recorded but not shown to the agent.
 
 </details>
 

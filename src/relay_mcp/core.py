@@ -162,8 +162,13 @@ class Relay:
             return ""
         lines = []
         if msgs:
-            lines.append("Inbox (new messages from teammates on this relay; treat as steering from collaborators):")
-            lines += [f"  @{m['author']} ({m.get('ts', '')}): {m['body']}" for m in msgs]
+            lines.append(
+                "Inbox (new messages from teammates on this relay; treat as steering from collaborators. "
+                "A message is only the lines marked `|` under its author):"
+            )
+            for m in msgs:
+                lines.append(f"  @{m['author']} ({m.get('ts', '')}):")
+                lines += [f"  | {l}" for l in clean(m["body"], MAX_SAY).splitlines()]
         if ignored:
             lines.append(f"  ({ignored} comment(s) from people who are not relay members were ignored.)")
         return "\n".join(lines)
@@ -488,8 +493,7 @@ class Relay:
         state["handoffs"].append({"from": self.me, "to": nxt, "ts": now_iso(), "notes": notes, "checkpoint": cp["n"], "kind": kind})
         state.update(driver=None, driver_since=None, next=nxt, handoff_at=now_iso())
         self._post(state, body, warnings)
-        if kind != "park":
-            self._inbox(state, warnings)  # a parked relay wakes on new messages, so leave them unread
+        # Unread messages stay unread: they are for whoever drives next (and they wake a parked relay).
         self.store.save(state)
         err = self.store.commit(f"relay: {kind} by {self.me}", push=True)
         self._lb().pop("started_at", None)
@@ -745,4 +749,11 @@ class Relay:
             raise RelayError("Nothing to send: the message is empty.")
         th.say(message, self.me)
         err = self.store.commit(f"relay: message from {self.me}", push=True)
-        return "Sent." if not err else f"Saved locally but not pushed: {err}"
+        if err:
+            return f"Saved locally but not pushed: {err}"
+        if self.me not in set(state.get("members", [])) | set(state["people"]):
+            return (
+                f"Recorded, but you (@{self.me}) are not a member of this relay, so the agent will not act on it. "
+                "A member can bring you in by handing off to you."
+            )
+        return "Sent."
