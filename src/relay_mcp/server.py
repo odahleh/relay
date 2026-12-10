@@ -22,8 +22,8 @@ Starting: when the user asks to start a relay, make sure you are on a feature br
 then call start. Ask the user (if they did not say) for the goal, who the teammates \
 are, and where updates should go: an existing issue / pull request number, a new GitHub \
 issue, or the local thread. For a hands-free round robin, set quantum_units: the size of \
-each person's turn. Choose a size plausible for the task (small fix: about 500k; a \
-feature: 1M to 2M; a large change: 3M or more) unless the user gives one.
+each person's turn. Choose a size plausible for the task (small fix: about 200k; a \
+feature: about 1M; a large change: 3M or more) unless the user gives one.
 
 Picking up: when asked to pick up / continue / join a relay, check out its branch, call \
 pickup, read what it returns, then continue the task. Do not re-explore what the log and \
@@ -88,7 +88,7 @@ def start(
     teammates: GitHub logins of the other people, in turn order. They may steer the agent through the thread.
     quantum_units: turn size for round robin, in input-token equivalents. When a turn reaches it, the agent
       hands off to the next person, whose `relay listen` picks up automatically. Pick a size plausible for the
-      task (roughly 500k for a small fix, 1M-2M for a feature, 3M+ for a large change). Omit for manual handoffs.
+      task (roughly 200k for a small fix, 1M for a feature, 3M+ for a large change). Omit for manual handoffs.
     thread: where progress is posted and teammates reply: an existing issue or pull request number ("42"),
       "new" to open a GitHub issue, or "local" to keep the thread in git (teammates use the `relay` CLI).
     budget_units: optional cap on what this user spends on the whole relay.

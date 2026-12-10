@@ -389,7 +389,9 @@ class Relay:
         entries = self._knowledge_entries()
         if entries:
             out += ["", "## Cached findings (search them with recall before re-exploring)"]
-            out += [f"- {e['question']}" for e in entries]
+            for e in entries:
+                answer = " ".join(e["finding"].split())
+                out.append(f"- {e['question']} → {answer[:240]}{'…' if len(answer) > 240 else ''}")
         inbox = self._inbox(state, warnings)
         if inbox:
             out += ["", inbox]
@@ -410,6 +412,8 @@ class Relay:
             if skipped:
                 out.append(f"({skipped} earlier events not shown: page them with recall(stretch=…, start=…) or search with recall(query=…).)")
             out += reversed(picked)
+        elif not events:
+            out += ["", "## Session trail", "(empty: no conversation has been logged for this relay yet; the checkpoints above are all there is)"]
         text = "\n".join(out)
         raw = state.get("stats", {}).get("raw_chars", 0)
         if raw:
@@ -474,7 +478,7 @@ class Relay:
                 warnings.append("A finding was skipped: each needs `question`, `finding` and `files`.")
         cp = self._checkpoint(state, summary, notes, commit_code, warnings)
         budget_line, frac = self.budget_status(state)
-        tail = f" · budget {frac:.0%}" if frac is not None else ""
+        tail = "" if frac is None else f" · {frac:.0%} of turn" if state.get("quantum") else f" · budget {frac:.0%}"
         self._post(state, f"**Checkpoint {cp['n']}** · @{self.me} · `{cp['code_sha'][:7]}`{tail}\n\n{summary}", warnings)
         inbox = self._inbox(state, warnings)
         self.store.save(state)
@@ -758,7 +762,7 @@ class Relay:
             spent = live if (login == self.me and live is not None) else p.get("spent")
             budget = p.get("budget")
             pct = f" ({spent / budget:.0%})" if budget and spent is not None else ""
-            out.append(f"  @{login}: spent {fmt(spent or 0)} of {fmt(budget) if budget else 'no budget'} units{pct}")
+            out.append(f"  @{login}: spent {fmt(spent or 0)}{' of ' + fmt(budget) if budget else ''} units{pct}")
         for c in state["checkpoints"][-5:]:
             out.append(f"  checkpoint {c['n']} [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}")
         stats = state.get("stats", {})
@@ -772,7 +776,7 @@ class Relay:
             rows = th._rows()[-6:]
             if rows:
                 out.append("Recent thread:")
-                out += [f"  @{r['author']}{' (agent)' if r.get('bot') else ''}: {' '.join(r['body'].split())[:200]}" for r in rows]
+                out += [f"  @{r['author']}{' (agent)' if r.get('bot') else ''}: {' '.join(r['body'].split())[:600]}" for r in rows]
         return "\n".join(out)
 
     def say(self, message: str) -> str:
