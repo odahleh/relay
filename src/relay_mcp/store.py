@@ -48,7 +48,7 @@ class Repo:
         if top is None:
             raise RelayError(
                 "Not inside a git repository. Start your agent inside the project, "
-                "or pass repo_path to relay_start / relay_pickup."
+                "or pass repo_path to the relay start / pickup tool."
             )
         self.top = top
         common = git(top, "rev-parse", "--git-common-dir").stdout.strip()
@@ -137,7 +137,7 @@ class Store:
         else:
             raise RelayError(
                 f"No relay found for branch `{r.branch}`. Check out the branch the relay "
-                "was started on (and `git fetch`), or call relay_start to begin one."
+                "was started on (and `git fetch`), or call the relay `start` tool to begin one."
             )
 
     def sync(self) -> None:
@@ -191,7 +191,7 @@ class Store:
     def blob_get(self, bid: str) -> str:
         bid = re.sub(r"[^0-9a-f]", "", bid.lower())
         if len(bid) < 6:
-            raise RelayError("Give the blob id shown in the log, e.g. relay_expand('ab12cd34ef567890').")
+            raise RelayError("Give the blob id shown in the log, e.g. recall(id='ab12cd34ef567890').")
         matches = list((self.wt / "blobs" / bid[:2]).glob(f"{bid}*.txt"))
         if len(matches) != 1:
             raise RelayError(f"No stored output with id {bid}.")
@@ -202,7 +202,7 @@ class Store:
         if isinstance(value, str):
             if len(value) > INPUT_STUB_AT:
                 bid = self.blob_put(value)
-                return f"[{len(value)} chars stored, relay_expand('{bid}')] {value[:120]}…"
+                return f"[{len(value)} chars stored, recall(id='{bid}')] {value[:120]}…"
             return value
         if isinstance(value, dict):
             return {k: self._stub_value(v) for k, v in value.items()}
@@ -277,7 +277,7 @@ def render(stretch: int, ev: dict, preview: int = PREVIEW) -> str:
     text = ev.get("text", "")
     if ev.get("blob"):
         head = text[:preview].replace("\n", " ⏎ ")
-        return f"{ref} {kind} ({ev['chars']} chars, relay_expand('{ev['blob']}')) {head}…"
+        return f"{ref} {kind} ({ev['chars']} chars, recall(id='{ev['blob']}')) {head}…"
     if kind == "tool_result":
         return f"{ref} tool_result {text}"
     return f"{ref} {kind}: {text}"

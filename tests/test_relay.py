@@ -194,12 +194,16 @@ def test_full_relay_between_two_people(world):
     assert "[1:" in hits and "patching the caller" in hits
     assert "No matches" in bob.history("deep-marker-xyz")
     deep = bob.history("deep-marker-xyz", search_outputs=True)
-    blob_id = deep.split("relay_expand('")[1].split("'")[0]
+    blob_id = deep.split("recall(id='")[1].split("'")[0]
     full = bob.expand(blob_id)
     assert full.count("noise line") == 400 and "[REDACTED:api-key]" in full
     assert "stretch 1 by @alice" in bob.history()
 
     assert "FRESH" in bob.knowledge_get("price computed")
+    both = bob.recall("price")  # one search over findings and the log
+    assert "## Cached findings" in both and "## Session log" in both
+    assert bob.recall(id=blob_id) == full
+    assert "stretch 1 by @alice" in bob.recall()
     (b / "app.py").write_text("def price():\n    return 3\n")
     assert "STALE" in bob.knowledge_get("price computed")
 
@@ -265,13 +269,17 @@ def test_mcp_server_speaks_the_protocol(world):
             async with ClientSession(read, write) as session:
                 init = await session.initialize()
                 tools = {t.name for t in (await session.list_tools()).tools}
-                started = await session.call_tool("relay_start", {"goal": "via mcp", "budget_units": 5})
-                status = await session.call_tool("relay_status", {})
-                return init.instructions, tools, started.content[0].text, status.content[0].text
+                started = await session.call_tool("start", {"goal": "via mcp", "budget_units": 5})
+                status = await session.call_tool("pickup", {})
+                finding = {"question": "Where is greet?", "finding": "greet() lives in app.py", "files": ["app.py"]}
+                await session.call_tool("checkpoint", {"summary": "looked around", "findings": [finding]})
+                found = await session.call_tool("recall", {"query": "greet"})
+                ended = await session.call_tool("end", {"outcome": "finished", "notes": "done"})
+                return init.instructions, tools, started.content[0].text, status.content[0].text, found.content[0].text, ended.content[0].text
 
-    instructions, tools, started, status = anyio.run(go)
-    assert "relay_checkpoint" in instructions and len(instructions) < 4096
-    assert {"relay_start", "relay_pickup", "relay_checkpoint", "relay_handoff", "relay_post", "relay_inbox",
-            "relay_history", "relay_expand", "relay_status", "knowledge_get", "knowledge_put",
-            "relay_finish", "relay_park"} <= tools
+    instructions, tools, started, status, found, ended = anyio.run(go)
+    assert "checkpoint" in instructions and len(instructions) < 4096
+    assert tools == {"start", "pickup", "checkpoint", "end", "recall"}
     assert "Relay started" in started and "via mcp" in status
+    assert "Cached findings" in found and "greet() lives in app.py" in found
+    assert "Relay finished" in ended

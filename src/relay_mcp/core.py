@@ -96,16 +96,16 @@ class Relay:
             frac = usage["units"] / quantum
             line = f"Turn: {frac:.0%} of the quantum ({fmt(usage['units'])} of {fmt(quantum)} units)."
             if frac >= 1:
-                line += " QUANTUM REACHED: call relay_handoff now so the next person's agent takes over."
+                line += " QUANTUM REACHED: call end(outcome='handoff') now so the next person's agent takes over."
             parts.append(line)
         budget = state["people"].get(self.me, {}).get("budget")
         if budget:
             bfrac = spent / budget
             line = f"Budget: {bfrac:.0%} used ({fmt(spent)} of {fmt(budget)} units)."
             if bfrac >= 1:
-                line += " OVER BUDGET: call relay_handoff now."
+                line += " OVER BUDGET: call end(outcome='handoff') now."
             elif bfrac >= WARN_AT:
-                line += " NEARLY SPENT: finish the step you are on, then call relay_handoff."
+                line += " NEARLY SPENT: finish the step you are on, then call end(outcome='handoff')."
             parts.append(line)
             frac = max(frac or 0, bfrac)
         elif not quantum:
@@ -203,7 +203,7 @@ class Relay:
                 )
             raise RelayError(
                 f"You (@{self.me}) are not driving this relay; {who}. "
-                "Call relay_pickup to take over before doing relay work."
+                "Call the relay `pickup` tool to take over before doing relay work."
             )
 
     def _load(self) -> dict:
@@ -211,7 +211,7 @@ class Relay:
         self.store.sync()
         state = self.store.load()
         if not state:
-            raise RelayError(f"No relay found for branch `{self.repo.branch}`. Call relay_start to begin one.")
+            raise RelayError(f"No relay found for branch `{self.repo.branch}`. Call the relay `start` tool to begin one.")
         return state
 
     # -- operations ---------------------------------------------------------
@@ -222,13 +222,13 @@ class Relay:
         if r.is_default_branch():
             raise RelayError(
                 f"`{r.branch}` is the default branch. A relay commits checkpoints to the current "
-                "branch, so create a feature branch first (git switch -c <name>) and call relay_start again."
+                "branch, so create a feature branch first (git switch -c <name>) and call `start` again."
             )
         kind, number = parse_thread_arg(thread)
         self.store.ensure(create=True)
         self.store.sync()
         if self.store.load():
-            raise RelayError("A relay already exists on this branch. Use relay_pickup to join it, or relay_status to look.")
+            raise RelayError("A relay already exists on this branch. Call `pickup` to join it.")
         others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
         rotation = [self.me, *dict.fromkeys(others)]
         if quantum_units and len(rotation) < 2:
@@ -272,8 +272,8 @@ class Relay:
             ),
             f"Thread: {self._thread(state).describe()}",
             self.budget_status(state)[0],
-            "Now: work on the goal. Call relay_checkpoint after each meaningful step; "
-            "call relay_handoff when the budget runs low or at a natural stopping point.",
+            "Now: work on the goal. Call `checkpoint` after each meaningful step; "
+            "call end(outcome='handoff') when the budget runs low or at a natural stopping point.",
         ]
         return "\n".join(out + [f"Warning: {w}" for w in warnings])
 
@@ -284,7 +284,7 @@ class Relay:
         if driver and driver != self.me and not force:
             raise RelayError(
                 f"@{driver} is driving this relay (since {state.get('driver_since', '?')}). "
-                "Ask them to hand off. If they are unreachable, call relay_pickup with force=true."
+                "Ask them to hand off. If they are unreachable, call pickup with force=true."
             )
         if state.get("status") == "done" and not force:
             raise RelayError("This relay is finished. Nothing to pick up (force=true reopens it).")
@@ -344,7 +344,7 @@ class Relay:
                     out.append(f"   notes: {c['notes']}")
         entries = self._knowledge_entries()
         if entries:
-            out += ["", "## Cached findings (call knowledge_get before re-exploring)"]
+            out += ["", "## Cached findings (search them with recall before re-exploring)"]
             out += [f"- {e['question']}" for e in entries]
         inbox = self._inbox(state, warnings)
         if inbox:
@@ -364,7 +364,7 @@ class Relay:
             skipped = len(events) - len(picked)
             out += ["", "## Session trail (most recent events; ids are [stretch:index])"]
             if skipped:
-                out.append(f"({skipped} earlier events not shown: page them with relay_history(stretch=…, start=…) or search with relay_history(query=…).)")
+                out.append(f"({skipped} earlier events not shown: page them with recall(stretch=…, start=…) or search with recall(query=…).)")
             out += reversed(picked)
         text = "\n".join(out)
         raw = state.get("stats", {}).get("raw_chars", 0)
@@ -373,8 +373,8 @@ class Relay:
             saved = 1 - loaded / raw if raw > loaded else 0
             text += (
                 f"\n\n---\nFull session log ≈ {fmt(raw / 4)} tokens; this pickup loaded ≈ {fmt(loaded / 4)} "
-                f"({saved:.0%} less). Nothing was dropped: use relay_history to search or page the log, "
-                "and relay_expand(id) for any stored output."
+                f"({saved:.0%} less). Nothing was dropped: use recall to search or page the log, "
+                "and recall(id=…) for any stored output."
             )
         text += "\n\nContinue the task from here. Checkpoint after each meaningful step."
         return text
@@ -407,10 +407,15 @@ class Relay:
         state["checkpoints"].append(cp)
         return cp
 
-    def checkpoint(self, summary: str, notes: str = "", commit_code: bool = True) -> str:
+    def checkpoint(self, summary: str, notes: str = "", commit_code: bool = True, findings: list[dict] | None = None) -> str:
         state = self._load()
         self._require_driver(state)
         warnings: list[str] = []
+        for f in findings or []:
+            if isinstance(f, dict) and f.get("question") and f.get("finding"):
+                self.knowledge_put(str(f["question"]), str(f["finding"]), list(f.get("files") or []))
+            else:
+                warnings.append("A finding was skipped: each needs `question`, `finding` and `files`.")
         cp = self._checkpoint(state, summary, notes, commit_code, warnings)
         budget_line, frac = self.budget_status(state)
         tail = f" · budget {frac:.0%}" if frac is not None else ""
@@ -545,7 +550,7 @@ class Relay:
                 per[(s, login)] = per.get((s, login), 0) + 1
             lines = ["Stretches in the log:"]
             lines += [f"- stretch {s} by @{login}: {n} events" for (s, login), n in sorted(per.items())]
-            lines.append("Search with relay_history(query='…'), or page with relay_history(stretch=N, start=0). Ids are [stretch:index].")
+            lines.append("Search with recall(query='…'), or page with recall(stretch=N, start=0). Ids are [stretch:index].")
             return "\n".join(lines)
         if not query:
             page = [(s, ev) for s, _, ev in events if ev["i"] >= start][: max(1, min(count, 200))]
@@ -587,6 +592,19 @@ class Relay:
         if offset + max_chars < len(text):
             part += f"\n… ({len(text) - offset - max_chars} more chars; call again with offset={offset + max_chars})"
         return part
+
+    def recall(self, query: str = "", id: str = "", stretch: int | None = None, start: int = 0,
+               count: int = 40, search_outputs: bool = False, offset: int = 0) -> str:
+        """One way to look back: a stored output by id, a search, a page of the log, or an overview."""
+        if id:
+            return self.expand(id.strip(), offset)
+        if stretch is not None and not query:
+            return self.history("", stretch, start, count)
+        known = self.knowledge_get(query)
+        if query and known.startswith("No cached"):
+            known = ""
+        log = self.history(query, None, start, count, search_outputs)
+        return "\n\n".join(p for p in ([f"## Cached findings\n{known}"] if known else []) + [f"## Session log\n{log}"])
 
     # -- knowledge cache ----------------------------------------------------
     def _hash(self, path: str) -> str:
@@ -642,7 +660,7 @@ class Relay:
                     scored.append((score, e))
             entries = [e for _, e in sorted(scored, key=lambda x: -x[0])[:5]]
             if not entries:
-                return f"No cached finding matches '{query}'. Explore, then save what you learn with knowledge_put."
+                return f"No cached finding matches '{query}'. Explore, then save what you learn in the `findings` of your next checkpoint."
         else:
             return "Cached findings:\n" + "\n".join(f"- {e['question']}" for e in entries)
         out = []

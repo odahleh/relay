@@ -96,7 +96,7 @@ The agent picks a turn size that suits the task, or give one: "turns of 1.5M uni
 ```mermaid
 flowchart LR
   A[A's agent works<br/>posts each step] --> L[Turn reaches the quantum<br/>checkpoints code + log]
-  L -- relay_handoff --> S[(Feature branch + log branch<br/>thread: B is up)]
+  L -- hands off --> S[(Feature branch + log branch<br/>thread: B is up)]
   S -- B's listener sees it --> B[B's agent picks up<br/>on B's account]
   B --> C[Continues the task]
   C -- turn used up --> S
@@ -206,17 +206,13 @@ It prints nothing until a threshold is crossed. Written against the documented h
 
 | Tool | Does |
 | --- | --- |
-| `relay_start` | Begin a relay on the current branch |
-| `relay_pickup` | Take over and load the context |
-| `relay_checkpoint` | Commit and push code, save the log, post an update, read the inbox, report budget |
-| `relay_handoff` | Checkpoint, release the driver seat, pass to the next person |
-| `relay_finish` | The goal is met: close the relay |
-| `relay_park` | A human decision is needed: post the question and wait |
-| `relay_post` / `relay_inbox` | Write to and read from the thread |
-| `relay_history` | Search or page the full log, across everyone |
-| `relay_expand` | Read a stored output in full |
-| `relay_status` | Who is driving, budgets, recent checkpoints |
-| `knowledge_get` / `knowledge_put` | Look up and cache findings about the code |
+| `start` | Begin a relay on the current branch |
+| `pickup` | Take over and load the context |
+| `checkpoint` | Commit and push code, save the log, post an update, read replies, cache findings, report budget |
+| `end` | Finish the turn: hand off, declare the goal met, or ask a human and wait |
+| `recall` | Search cached findings and the full log, across everyone; read a stored output in full |
+
+Five tools, so the relay itself costs little context. People use the `relay` command instead: `listen`, `status`, `say`, `pass`.
 
 ## Limits
 

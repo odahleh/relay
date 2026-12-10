@@ -29,23 +29,23 @@ from .store import Repo
 
 PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
-    "Call relay_pickup, read what it returns, and continue the task. Checkpoint after each "
-    "meaningful step. When a relay tool says QUANTUM REACHED or OVER BUDGET, call relay_handoff "
-    "with notes for the next agent and stop. If the goal is fully met, call relay_finish with a "
-    "summary. If you cannot proceed without a human decision, call relay_park with the question. "
-    "Always end by calling exactly one of relay_handoff, relay_finish or relay_park."
+    "Call the relay pickup tool, read what it returns, and continue the task. Checkpoint after each "
+    "meaningful step. Always finish by calling the relay end tool exactly once, then stop: "
+    "outcome='handoff' with notes for the next agent when a relay tool says QUANTUM REACHED or "
+    "OVER BUDGET; outcome='finished' with a summary if the goal is fully met; outcome='needs_human' "
+    "with the question if you cannot proceed without a human decision."
 )
 TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
-    "Call relay_pickup,",
-    "The previous driver went quiet mid-turn, so call relay_pickup with force=true; you continue "
+    "Call the relay pickup tool,",
+    "The previous driver went quiet mid-turn, so call the relay pickup tool with force=true; you continue "
     "from their last checkpoint and anything they did after it is lost. Then",
 )
 # What an agent prints when the account has no usage left. Only checked on a failed run.
 LIMIT_RE = re.compile(r"usage limit|rate limit|hit your limit|limit reached|rate_limit_error|out of extra usage", re.I)
 RESUME_PROMPT = (
     "You stopped before handing off, and you are still driving this relay with no human watching. "
-    "Call relay_status, then continue the task. End by calling exactly one of relay_handoff, "
-    "relay_finish or relay_park."
+    "Call the relay pickup tool to see where things stand, then continue the task. Finish by calling "
+    "the relay end tool exactly once (outcome handoff, finished or needs_human)."
 )
 LOG_REF = "refs/remotes/origin/relay-log/"
 LOCAL_REF = "refs/heads/relay-log/"

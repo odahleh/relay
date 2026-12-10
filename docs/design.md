@@ -32,17 +32,17 @@ At each checkpoint relay reads the new part of the harness transcript and turns 
 - tool output over 1,500 characters becomes a 300-character preview plus a blob id;
 - long strings inside tool inputs (file bodies, patches) become blob ids too.
 
-On pickup the agent gets the goal, handoff notes, all checkpoints, the list of cached findings, unread messages, and the most recent events up to a token allowance (15k by default). The rest is reachable through `relay_history` and `relay_expand`. On one real 58k-token session, stubbing cut the inline size by 78%.
+On pickup the agent gets the goal, handoff notes, all checkpoints, the list of cached findings, unread messages, and the most recent events up to a token allowance (15k by default). The rest is reachable through `recall`. On one real 58k-token session, stubbing cut the inline size by 78%.
 
 An earlier idea was to store references to commits and regenerate output from git. Blobs are simpler and also cover output that cannot be regenerated (test runs, command output). Git deduplicates identical blobs.
 
 ## Driver lease
 
-`state.json` names one driver. `relay_pickup` refuses while someone else holds the seat, unless forced. `relay_checkpoint` and `relay_handoff` refuse for anyone but the driver.
+`state.json` names one driver. `pickup` refuses while someone else holds the seat, unless forced. `checkpoint` and `end` refuse for anyone but the driver.
 
 ## Round robin
 
-`relay_start(quantum_units=…, teammates=[…])` fixes a rotation and a turn size. Every relay tool reports how far through the quantum the current turn is; once it is reached the agent is told to hand off, and `relay_handoff` picks the next person in the rotation. There is no hard cap and no fairness accounting beyond the rotation: a turn ends at the first checkpoint after the quantum.
+`start(quantum_units=…, teammates=[…])` fixes a rotation and a turn size. Every relay tool reports how far through the quantum the current turn is; once it is reached the agent is told to hand off, and a handoff picks the next person in the rotation. There is no hard cap and no fairness accounting beyond the rotation: a turn ends at the first checkpoint after the quantum.
 
 ## Hands-free pickup
 
@@ -57,7 +57,7 @@ An earlier idea was to store references to commits and regenerate output from gi
 
 Then it runs `claude -p` in the branch's checkout (or a dedicated worktree under `~/.relay/work/`), with the relay MCP server attached and a fixed session id so the transcript can be found. Agent sessions it did not start are never touched. If the relay looks the same after two runs, the listener parks it for a human instead of burning tokens. If a run fails with a usage-limit message, the listener itself (no tokens) commits the work in progress and passes the turn to the next person who is not sitting out.
 
-An agent ends a turn in one of three ways: `relay_handoff` (pass it on), `relay_finish` (done), `relay_park` (needs a human).
+An agent ends a turn with `end`, in one of three ways: `handoff` (pass it on), `finished` (done), `needs_human` (post a question and wait).
 
 ## Budget
 
@@ -65,7 +65,7 @@ Usage comes from the transcript: every model call at or after the stretch starte
 
 ## Knowledge cache
 
-`knowledge_put(question, finding, files)` stores the finding with the git blob hash of each file. `knowledge_get` recomputes the hashes: unchanged means FRESH, anything else means STALE and names the files.
+A checkpoint's `findings` (question, finding, files) are stored with the git blob hash of each file. `recall` recomputes the hashes: unchanged means FRESH, anything else means STALE and names the files.
 
 ## Threads
 
