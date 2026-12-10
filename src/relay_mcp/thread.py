@@ -59,6 +59,12 @@ class LocalThread:
         return new, [r["id"] for r in rows], len(fresh) - len(new)
 
 
+def repo_from_url(url: str) -> str | None:
+    """`owner/name` from a GitHub remote URL, so no API call is needed to learn it."""
+    m = re.search(r"github\.com[:/]+([^/\s]+/[^/\s]+?)(?:\.git)?/?$", url or "")
+    return m.group(1) if m else None
+
+
 class GitHubThread:
     kind = "github"
 
@@ -75,14 +81,22 @@ class GitHubThread:
 
     @classmethod
     def repo_name(cls, top) -> str:
+        name = repo_from_url(run(["git", "remote", "get-url", "origin"], top, check=False).stdout.strip())
+        if name:
+            return name
         cls._check_gh()
         return run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], top).stdout.strip()
 
     @classmethod
     def create(cls, top, title: str, body: str) -> "GitHubThread":
         repo = cls.repo_name(top)
-        p = run(["gh", "issue", "create", "--repo", repo, "--title", title, "--body-file", "-"], top, input=f"{body}\n\n{MARK}")
-        url = p.stdout.strip().splitlines()[-1]
+        cls._check_gh()
+        # REST, like every other call here: some environments can reach it but not GraphQL.
+        p = run(
+            ["gh", "api", "-X", "POST", f"repos/{repo}/issues", "-f", f"title={title}", "-F", "body=@-", "--jq", ".html_url"],
+            top, input=f"{body}\n\n{MARK}",
+        )
+        url = (p.stdout.strip().splitlines() or [""])[-1]
         m = re.search(r"/(\d+)$", url)
         if not m:
             raise RelayError(f"Could not read the new issue number from: {url}")
@@ -99,7 +113,7 @@ class GitHubThread:
     def post(self, body: str, author: str) -> None:
         self._check_gh()
         run(
-            ["gh", "issue", "comment", str(self.number), "--repo", self.repo, "--body-file", "-"],
+            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{self.number}/comments", "-F", "body=@-", "--silent"],
             self.top,
             input=f"{body}\n\n{MARK}",
         )
