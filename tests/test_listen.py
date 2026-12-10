@@ -118,11 +118,17 @@ def test_stuck_agent_is_parked_then_resumes_on_reply(world, monkeypatch):
 
 
 def test_next_in_line_steps_in_when_someone_is_away(world, monkeypatch):
-    start_round_robin(world)  # bob is next, but bob never runs a listener
-    assert listen_as(world, monkeypatch, "alice", "finish", grace=600)[0] == 0
+    base = {"status": "active", "driver": None, "next": "bob", "rotation": ["alice", "bob", "cara"], "handoff_at": "2026-01-01T00:00:00+00:00"}
+    late = parse_ts(base["handoff_at"]).timestamp() + 5000
+    assert "@bob has not picked up" in my_turn(base, "cara", late, 600)
+    # ...but never the person who just handed it off: that would give one account back-to-back turns (#10).
+    assert my_turn({**base, "handoffs": [{"from": "cara", "to": "bob"}]}, "cara", late, 600) is None
+    assert "@bob has not picked up" in my_turn({**base, "handoffs": [{"from": "cara", "to": "bob"}]}, "alice", late, 600)
+
+    start_round_robin(world)  # two people: alice handed to bob, and bob never runs a listener
     n, said = listen_as(world, monkeypatch, "alice", "finish", grace=0)
-    assert n == 1 and "@bob has not picked up" in said[0]
-    assert state_of(world)["status"] == "done"
+    assert n == 0 and said == []  # the relay waits for bob
+    assert state_of(world)["next"] == "bob"
 
 
 def test_stale_driver_rules():

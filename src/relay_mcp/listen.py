@@ -111,6 +111,9 @@ def my_turn(state: dict, me: str, now: float, grace: int, stale: int = 1800) -> 
         return None
     if not nxt or nxt not in rot:
         return "nobody is assigned"
+    handoffs = state.get("handoffs") or []
+    if handoffs and handoffs[-1].get("from") == me:
+        return None  # I just handed this off; taking it straight back would defeat the rotation
     distance = (rot.index(me) - rot.index(nxt)) % len(rot)
     waited = now - parse_ts(state.get("handoff_at") or "").timestamp()
     if distance and waited > grace * distance:
