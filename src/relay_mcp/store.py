@@ -127,6 +127,7 @@ class Store:
         if not r.branch:
             raise RelayError("You are on a detached HEAD. Check out the relay's branch first.")
         if (self.wt / ".git").exists():
+            self._unsparse()
             return
         old = self.wt.parent / re.sub(r"[^A-Za-z0-9_.\-]+", "__", r.branch)  # the name used before 0.2
         if (old / ".git").exists():
@@ -134,6 +135,7 @@ class Store:
             if p.stdout.strip() == self.lb:
                 git(r.top, "worktree", "move", old, self.wt, check=False)
                 if (self.wt / ".git").exists():
+                    self._unsparse()
                     return
         git(r.top, "worktree", "prune", check=False)
         if r.has_remote:
@@ -148,13 +150,19 @@ class Store:
         elif create:
             git(r.top, "worktree", "add", "-q", "--detach", self.wt)
             git(self.wt, "checkout", "-q", "--orphan", self.lb)
-            git(self.wt, "rm", "-rf", "-q", "--ignore-unmatch", ".")
+            git(self.wt, "read-tree", "--empty")  # an empty index, even where a sparse checkout hides paths
             git(self.wt, "clean", "-fdxq")
         else:
             raise RelayError(
                 f"No relay found for branch `{r.branch}`. Check out the branch the relay "
                 "was started on (and `git fetch`), or call the relay `start` tool to begin one."
             )
+        self._unsparse()
+
+    def _unsparse(self) -> None:
+        """The log is not the project: a clone's sparse-checkout rules must not apply to it."""
+        if git(self.wt, "config", "--get", "core.sparseCheckout", check=False).stdout.strip() == "true":
+            git(self.wt, "sparse-checkout", "disable", check=False)
 
     def sync(self) -> None:
         """Bring in the other side's log commits."""
@@ -177,9 +185,15 @@ class Store:
 
     def commit(self, message: str, push: bool = False) -> str | None:
         """Commit the log. Returns an error string if a requested push failed."""
-        git(self.wt, "add", "-A")
+        p = git(self.wt, "add", "--sparse", "-A", check=False)
+        if p.returncode != 0:  # git before 2.34 has no --sparse
+            p = git(self.wt, "add", "-A", check=False)
+        if p.returncode != 0:
+            return "could not stage the log: " + p.stderr.strip()[:300]
         if git(self.wt, "diff", "--cached", "--quiet", check=False).returncode != 0:
-            git(self.wt, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message)
+            p = git(self.wt, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message, check=False)
+            if p.returncode != 0:
+                return "could not commit the log: " + (p.stderr or p.stdout).strip()[:300]
         if not push or not self.repo.has_remote:
             return None
         ref = f"{self.lb}:{self.lb}"

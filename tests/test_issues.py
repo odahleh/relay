@@ -71,3 +71,23 @@ def gh(world, monkeypatch):
 
     world.posts, world.gh_box = posts, box
     return world
+
+
+def test_sparse_checkout_does_not_break_or_bloat_the_log(world):  # #2
+    for d in ("pkg", "other"):
+        (world.a / d).mkdir()
+        (world.a / d / "f.txt").write_text(d)
+    sh(world.a, "git", "add", "-A")
+    sh(world.a, "git", "commit", "-q", "-m", "dirs")
+    sh(world.a, "git", "push", "-q", "origin", "main")
+    sh(world.a, "git", "sparse-checkout", "set", "--cone", "pkg")
+    sh(world.a, "git", "switch", "-q", "-c", "feature/sparse")
+    t = Transcript(world.tmp / "a.jsonl")
+    alice = world.as_("alice", t)
+    alice.start("sparse", teammates=["bob"])
+    t.say("did something", USAGE)
+    out = world.as_("alice", t).handoff("over to bob", "bob")  # writes segments/, outside any cone
+    assert "NOT" not in out
+    files = sh(world.remote, "git", "ls-tree", "-r", "--name-only", "relay-log/feature/sparse").split()
+    assert "state.json" in files and any(f.startswith("segments/") for f in files)
+    assert not any(f.startswith(("pkg/", "other/")) or f == "app.py" for f in files)  # the log is not a copy of the repo
