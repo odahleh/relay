@@ -91,3 +91,19 @@ def test_sparse_checkout_does_not_break_or_bloat_the_log(world):  # #2
     files = sh(world.remote, "git", "ls-tree", "-r", "--name-only", "relay-log/feature/sparse").split()
     assert "state.json" in files and any(f.startswith("segments/") for f in files)
     assert not any(f.startswith(("pkg/", "other/")) or f == "app.py" for f in files)  # the log is not a copy of the repo
+
+
+def test_a_command_from_another_session_does_not_publish_that_session(world, monkeypatch, capsys):  # #4
+    sh(world.a, "git", "switch", "-q", "-c", "feature/x")
+    agent = Transcript(world.tmp / "agent.jsonl")
+    world.as_("alice", agent).start("Do it", teammates=["bob"])
+    agent.say("the relay agent's own work", USAGE)
+
+    other = Transcript(world.tmp / "other.jsonl")  # an unrelated session in the same clone runs `relay pass`
+    other.say("private conversation that has nothing to do with the relay", USAGE)
+    monkeypatch.setenv("RELAY_TRANSCRIPT", str(other.path))
+    monkeypatch.setenv("RELAY_USER", "alice")
+    monkeypatch.chdir(world.a)
+    assert cli.main(["pass", "stepping away"]) == 0
+    log = sh(world.remote, "git", "log", "-p", "relay-log/feature/x")
+    assert "the relay agent's own work" in log and "private conversation" not in log

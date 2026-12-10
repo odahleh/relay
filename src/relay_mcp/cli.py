@@ -74,11 +74,12 @@ def _hook() -> int:
         data = json.load(sys.stdin)
         from .core import WARN_AT, Relay
 
-        relay = Relay(data.get("cwd"))
+        relay = Relay(data.get("cwd"), resolve=False)
         lb = relay._lb()
         if not lb.get("started_at"):
             return 0
-        if data.get("transcript_path") and lb.get("transcript") != data["transcript_path"]:
+        # Only a hint for a turn that has not found its session yet: another session in this clone must not replace it.
+        if data.get("transcript_path") and not lb.get("pinned") and lb.get("transcript") != data["transcript_path"]:
             lb["transcript"] = data["transcript_path"]
             relay._save_local()
         if time.time() - lb.get("hook_checked", 0) < 45:
@@ -151,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         from .core import Relay
 
-        relay = Relay()
+        relay = Relay(resolve=False)  # a person's command is never the driving agent's session
         if args.cmd == "pass":
             print(relay.pass_turn(args.reason))
         else:

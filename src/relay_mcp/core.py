@@ -41,7 +41,10 @@ def clean(text: str | None, limit: int) -> str:
 
 
 class Relay:
-    def __init__(self, cwd: str | None = None):
+    def __init__(self, cwd: str | None = None, resolve: bool = True):
+        # resolve=False: never go looking for a session transcript. The command line and the listener
+        # run outside the driving agent's session, so whatever they found would be someone else's.
+        self._resolve = resolve
         self.repo = Repo(cwd)
         self.store = Store(self.repo)
         self.me = self.repo.me()
@@ -55,7 +58,15 @@ class Relay:
         self.repo.save_local(self._loc)
 
     def _transcript(self) -> Path | None:
-        return find_transcript(self.repo.top, self._lb().get("transcript"))
+        lb = self._lb()
+        if lb.get("pinned"):  # the session that started or picked up this turn, and only that one
+            return Path(lb["pinned"]) if os.path.exists(lb["pinned"]) else None
+        if not self._resolve:
+            return None
+        t = find_transcript(self.repo.top, lb.get("transcript"))
+        if t and lb.get("started_at"):
+            lb["pinned"] = str(t)
+        return t
 
     def _open_stretch(self, state: dict, include_prior: bool = False) -> None:
         lb = self._lb()

@@ -192,7 +192,7 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
         try:
             reason, resume = None, False
             if status == "parked":
-                if state.get("next") == me and Relay(str(workdir(repo, branch))).has_unread():
+                if state.get("next") == me and Relay(str(workdir(repo, branch)), resolve=False).has_unread():
                     reason = "a teammate answered the parked question"
             elif mine:
                 # Only continue a turn this listener started; never interfere with an interactive session.
@@ -221,7 +221,7 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
                 if not info.get("gave_up"):
                     say(f"[{branch}] the agent ran {opts.max_stalls} times without progress; stopping and asking for a human")
                     if status != "parked":
-                        relay = Relay(str(wd))
+                        relay = Relay(str(wd), resolve=False)
                         if not mine:
                             relay.pickup(force=takeover)
                         relay.park(
