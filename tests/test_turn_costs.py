@@ -75,3 +75,22 @@ def test_does_not_wait_for_someone_who_ran_out(world, monkeypatch):
     assert relay._next_in_rotation(st) == "alice"
     st["out"]["alice"] = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
     assert relay._next_in_rotation(st) == "bob"  # both out: whoever is back soonest
+
+
+@pytest.mark.parametrize("mine, forced", [({}, "1"), ({"ENABLE_PROMPT_CACHING_1H": "1"}, None), ({"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"}, None)])
+def test_unattended_turns_use_the_cheaper_cache(tmp_path, monkeypatch, mine, forced):
+    import relay_mcp.listen as listen
+
+    seen = {}
+    for k in listen.CACHE_CHOICES:
+        monkeypatch.delenv(k, raising=False)
+    for k, v in mine.items():
+        monkeypatch.setenv(k, v)
+
+    def popen(cmd, env, **k):
+        seen.update(env)
+        raise FileNotFoundError
+
+    monkeypatch.setattr(listen.subprocess, "Popen", popen)
+    listen.launch(tmp_path, "p", "s", False, listen.Options(), tmp_path / "log", "bob")
+    assert seen.get("FORCE_PROMPT_CACHING_5M") == forced

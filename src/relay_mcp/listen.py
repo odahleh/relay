@@ -281,14 +281,21 @@ def dedicated(wd: Path) -> bool:
     return (home / "work").resolve() in wd.resolve().parents
 
 
+CACHE_CHOICES = ("FORCE_PROMPT_CACHING_5M", "ENABLE_PROMPT_CACHING_1H", "CLAUDE_CODE_PROMPT_CACHE_TTL")  # this person has decided
+
+
 def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str, expect: str = "", pid_path: Path | None = None, tick=None) -> int:
     # Do not leak this process's own agent session into the child.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k == "CLAUDE_CONFIG_DIR"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k in ("CLAUDE_CONFIG_DIR", *CACHE_CHOICES)}
     ours = {
         "RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me,
         "RELAY_UNATTENDED": "1", "RELAY_MAX_TURN": str(opts.max_turn), "RELAY_EXPECT": expect, "RELAY_AGENT": opts.agent if opts.agent in AGENTS else "other",
     }
     env.update(ours)
+    if not any(k in os.environ for k in CACHE_CHOICES):
+        # On a subscription Claude Code keeps its prompt cache for an hour, and writing that costs 2 instead of 1.25.
+        # It pays off when somebody comes back after a break; an unattended agent hardly ever waits five minutes.
+        env["FORCE_PROMPT_CACHING_5M"] = "1"
     custom = os.environ.get("RELAY_AGENT_CMD")
     if custom:
         cmd = shlex.split(custom)
