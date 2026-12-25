@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Security:** text from the shared log can no longer control your terminal. Control codes in a teammate's summary, message or question are removed before they are printed.
+- Joining a relay shows what its task is, before your agent spends anything on it.
+- A finished relay links to GitHub's pull request form, ready to send.
+
 ## 0.2.0 (2026-12-25)
 
 - An agent that fails twice in a row, for any reason, passes its turn to the next person. The relay only stops for a human when everyone's agent has failed.
