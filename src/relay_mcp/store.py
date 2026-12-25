@@ -23,7 +23,7 @@ import re
 import time
 from pathlib import Path
 
-from .gitutil import RelayError, git, run
+from .gitutil import RelayError, git, git_alone, run
 from .scrub import scrub
 
 RESULT_STUB_AT = 1500  # tool output longer than this is moved to a blob
@@ -54,6 +54,8 @@ def _merge(base: dict, mine: dict, theirs: dict) -> dict:
 
 NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]{0,99}")
 SHA = re.compile(r"[0-9a-f]{7,64}")
+LONG_LIVED = re.compile(r"(?i)main|master|trunk|dev|devel|develop|development|staging|stage|stable|next|canary|prod|production|gh-pages|releases?(?:[/_-].*)?|v?\d+(?:\.(?:\d+|x))*")
+BRANCH = re.compile(r"[\w./@+=#-]+")  # git allows `;` and `$` too, which would run when somebody pastes the command relay shows
 
 
 def checked(state) -> dict:
@@ -65,8 +67,13 @@ def checked(state) -> dict:
             raise ValueError(f"the relay's state.json has a bad {what}")
 
     name = lambda x: isinstance(x, str) and bool(NAME.fullmatch(x))  # noqa: E731
+    text = lambda x, most=20_000: x is None or (isinstance(x, str) and len(x) <= most)  # noqa: E731
+    good_size = lambda x: isinstance(x, (int, float)) and 0 <= x < float("inf")  # noqa: E731
     sha = lambda x: not x or (isinstance(x, str) and bool(SHA.fullmatch(x)))  # noqa: E731
     need(isinstance(state, dict), "format")
+    for k, empty in {"members": [], "rotation": [], "checkpoints": [], "handoffs": [], "people": {}, "out": {}, "stats": {}}.items():
+        if k in state and state[k] is None:
+            state[k] = empty
     for k in ("driver", "next"):
         need(state.get(k) is None or name(state[k]), k)
     for k in ("members", "rotation"):
@@ -76,14 +83,17 @@ def checked(state) -> dict:
     need(all(isinstance(v, dict) for v in (state.get("people") or {}).values()), "people")
     for k in ("goal", "branch"):
         need(isinstance(state.get(k, ""), str), k)
-    need(isinstance(state.get("stretch", 0), int) and isinstance(state.get("quantum") or 0, (int, float)), "stretch or quantum")
+    need(isinstance(state.get("stretch", 0), int) and (state.get("quantum") is None or good_size(state["quantum"])), "stretch or quantum")
+    need(len(state.get("goal") or "") <= 20_000, "goal: it is too long")
     need(sha(state.get("base_sha")), "base_sha")
     for k in ("checkpoints", "handoffs"):
         need(isinstance(state.get(k) or [], list) and all(isinstance(x, dict) for x in state.get(k) or []), k)
     for c in state.get("checkpoints") or []:
         need(sha(c.get("code_sha")) and name(c.get("driver") or "x"), "checkpoint")
+        need(isinstance(c.get("summary", ""), str) and all(text(c.get(k)) for k in ("summary", "notes", "ts", "problem")), "checkpoint")
+        c.setdefault("summary", "")
     for h in state.get("handoffs") or []:
-        need(name(h.get("from") or "x") and name(h.get("to") or "x") and isinstance(h.get("notes") or "", str), "handoff")
+        need(name(h.get("from") or "x") and name(h.get("to") or "x") and text(h.get("notes")) and text(h.get("ts"), 100), "handoff")
     need(isinstance(state.get("thread") or {}, dict), "thread")
     return state
 
@@ -183,6 +193,10 @@ class Repo:
         return name
 
     # -- code branch --------------------------------------------------------
+    def is_shared_branch(self) -> bool:
+        """A branch other work depends on. Relay commits and pushes on its own, so it never does that here."""
+        return bool(LONG_LIVED.fullmatch(self.branch)) or self.is_default_branch()
+
     def is_default_branch(self) -> bool:
         p = git(self.top, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
         if p.returncode == 0:
@@ -242,7 +256,7 @@ class Store:
 
     def withdrawn(self) -> bool:
         """This log was on the remote and is not any more: somebody deleted it, so it must not be pushed back."""
-        known = git(self.repo.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
+        known = git_alone(self.repo.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
         if known:
             self._shared_mark.parent.mkdir(parents=True, exist_ok=True)
             self._shared_mark.touch()
@@ -252,20 +266,20 @@ class Store:
     def discard_leftovers(self) -> None:
         """A relay command that was killed halfway leaves changes nobody committed. They never happened.
         Only call this while holding the clone's lock: then no other command is halfway."""
-        stale = Path(git(self.wt, "rev-parse", "--path-format=absolute", "--git-path", "index.lock", check=False).stdout.strip() or "/nonexistent")
+        stale = Path(git_alone(self.wt, "rev-parse", "--path-format=absolute", "--git-path", "index.lock", check=False).stdout.strip() or "/nonexistent")
         if stale.exists():
             stale.unlink(missing_ok=True)
-        if not git(self.wt, "status", "--porcelain", check=False).stdout.strip() and git(self.wt, "branch", "--show-current", check=False).stdout.strip():
+        if not git_alone(self.wt, "status", "--porcelain", check=False).stdout.strip() and git_alone(self.wt, "branch", "--show-current", check=False).stdout.strip():
             return
-        git(self.wt, "rebase", "--abort", check=False)
-        if git(self.wt, "reset", "-q", "--hard", check=False).returncode != 0:  # killed before the very first commit
-            git(self.wt, "read-tree", "--empty", check=False)
-        git(self.wt, "clean", "-fdq", check=False)
+        git_alone(self.wt, "rebase", "--abort", check=False)
+        if git_alone(self.wt, "reset", "-q", "--hard", check=False).returncode != 0:  # killed before the very first commit
+            git_alone(self.wt, "read-tree", "--empty", check=False)
+        git_alone(self.wt, "clean", "-fdq", check=False)
 
     def retire(self) -> None:
         """Make room for a new relay on a branch whose log somebody deleted from the remote."""
-        git(self.repo.top, "worktree", "remove", "--force", self.wt, check=False)
-        git(self.repo.top, "branch", "-m", self.lb, f"relay-rescue/log-{safe_name(self.repo.branch)}-{int(time.time())}", check=False)
+        git_alone(self.repo.top, "worktree", "remove", "--force", self.wt, check=False)
+        git_alone(self.repo.top, "branch", "-m", self.lb, f"relay-rescue/log-{safe_name(self.repo.branch)}-{int(time.time())}", check=False)
         self._shared_mark.unlink(missing_ok=True)
 
     # -- worktree -----------------------------------------------------------
@@ -278,27 +292,27 @@ class Store:
             return
         old = self.wt.parent / re.sub(r"[^A-Za-z0-9_.\-]+", "__", r.branch)  # the name used before 0.2
         if (old / ".git").exists():
-            p = git(old, "branch", "--show-current", check=False)
+            p = git_alone(old, "branch", "--show-current", check=False)
             if p.stdout.strip() == self.lb:
-                git(r.top, "worktree", "move", old, self.wt, check=False)
+                git_alone(r.top, "worktree", "move", old, self.wt, check=False)
                 if (self.wt / ".git").exists():
                     self._unsparse()
                     return
-        git(r.top, "worktree", "prune", check=False)
+        git_alone(r.top, "worktree", "prune", check=False)
         if r.has_remote:
-            self._fetched = git(r.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
-        has_local = git(r.top, "show-ref", "--verify", "-q", f"refs/heads/{self.lb}", check=False).returncode == 0
-        has_remote = git(r.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
+            self._fetched = git_alone(r.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        has_local = git_alone(r.top, "show-ref", "--verify", "-q", f"refs/heads/{self.lb}", check=False).returncode == 0
+        has_remote = git_alone(r.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
         self.wt.parent.mkdir(parents=True, exist_ok=True)
         if has_local:
-            git(r.top, "worktree", "add", "-q", self.wt, self.lb)
+            git_alone(r.top, "worktree", "add", "-q", self.wt, self.lb)
         elif has_remote:
-            git(r.top, "worktree", "add", "-q", "-b", self.lb, self.wt, f"origin/{self.lb}")
+            git_alone(r.top, "worktree", "add", "-q", "-b", self.lb, self.wt, f"origin/{self.lb}")
         elif create:
-            git(r.top, "worktree", "add", "-q", "--detach", "--no-checkout", self.wt)
-            git(self.wt, "symbolic-ref", "HEAD", f"refs/heads/{self.lb}")
-            git(self.wt, "read-tree", "--empty")  # an empty index, even where a sparse checkout hides paths
-            git(self.wt, "clean", "-fdxq")
+            git_alone(r.top, "worktree", "add", "-q", "--detach", "--no-checkout", self.wt)
+            git_alone(self.wt, "symbolic-ref", "HEAD", f"refs/heads/{self.lb}")
+            git_alone(self.wt, "read-tree", "--empty")  # an empty index, even where a sparse checkout hides paths
+            git_alone(self.wt, "clean", "-fdxq")
         else:
             raise RelayError(
                 f"No relay found for branch `{r.branch}`. Check out the branch the relay "
@@ -308,15 +322,15 @@ class Store:
 
     def _unsparse(self) -> None:
         """The log is not the project: a clone's sparse-checkout rules must not apply to it."""
-        if git(self.wt, "config", "--get", "core.sparseCheckout", check=False).stdout.strip() == "true":
-            git(self.wt, "sparse-checkout", "disable", check=False)
+        if git_alone(self.wt, "config", "--get", "core.sparseCheckout", check=False).stdout.strip() == "true":
+            git_alone(self.wt, "sparse-checkout", "disable", check=False)
 
     def ahead(self) -> int:
         """How many log commits exist only on this machine."""
         if not self.repo.has_remote or not (self.wt / ".git").exists():
             return 0
-        known = git(self.repo.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
-        p = git(self.wt, "rev-list", "--count", f"{self._remote_ref}..{self.lb}" if known else self.lb, check=False)
+        known = git_alone(self.repo.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
+        p = git_alone(self.wt, "rev-list", "--count", f"{self._remote_ref}..{self.lb}" if known else self.lb, check=False)
         return int(p.stdout.strip() or 0) if p.returncode == 0 else 0
 
     def sync(self, push: bool = True) -> None:
@@ -325,45 +339,45 @@ class Store:
             return
         ref = f"{self.lb}:{self.lb}"
         p, self._fetched = self._fetched, None
-        p = p or git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        p = p or git_alone(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
         if p.returncode != 0:  # not on the remote yet, deleted from it, or offline
             if "couldn't find remote ref" in p.stderr:
                 self.withdrawn()  # notes that it had been shared
-                git(self.repo.top, "update-ref", "-d", self._remote_ref, check=False)
+                git_alone(self.repo.top, "update-ref", "-d", self._remote_ref, check=False)
             if push and not self.withdrawn() and self.ahead():
-                git(self.wt, "push", "-q", "origin", ref, check=False)
-                git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+                git_alone(self.wt, "push", "-q", "origin", ref, check=False)
+                git_alone(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
             return
-        p = git(self.wt, "rebase", "-q", "--autostash", self._remote_ref, check=False)
+        p = git_alone(self.wt, "rebase", "-q", "--autostash", self._remote_ref, check=False)
         if p.returncode != 0:
             # Someone else changed the relay at the same moment and got there first. Their version
             # stands; drop mine so this clone is not left stuck on a conflict nobody can see.
-            git(self.wt, "rebase", "--abort", check=False)
+            git_alone(self.wt, "rebase", "--abort", check=False)
             kept = ""
-            mine = git(self.wt, "diff", "--name-only", f"{self._remote_ref}...{self.lb}", "--", "segments", check=False)
+            mine = git_alone(self.wt, "diff", "--name-only", f"{self._remote_ref}...{self.lb}", "--", "segments", check=False)
             if mine.stdout.strip():  # part of the conversation is only here
                 name = f"relay-rescue/log-{safe_name(self.repo.branch)}-{int(time.time())}"
-                if git(self.wt, "branch", name, self.lb, check=False).returncode == 0:
+                if git_alone(self.wt, "branch", name, self.lb, check=False).returncode == 0:
                     kept = f" Your part of the log is kept on the local branch `{name}`."
-            git(self.wt, "reset", "-q", "--hard", self._remote_ref, check=False)
-            git(self.wt, "clean", "-fdq", check=False)
+            git_alone(self.wt, "reset", "-q", "--hard", self._remote_ref, check=False)
+            git_alone(self.wt, "clean", "-fdq", check=False)
             raise RelayError(
                 "A teammate changed this relay at the same moment and got there first, so your last relay "
                 f"action was NOT saved.{kept} Call pickup to see where things stand before doing anything else."
             )
         if push and self.ahead():
-            git(self.wt, "push", "-q", "origin", ref, check=False)
-            git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+            git_alone(self.wt, "push", "-q", "origin", ref, check=False)
+            git_alone(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
 
     def commit(self, message: str, push: bool = False) -> str | None:
         """Commit the log. Returns an error string if a requested push failed."""
-        p = git(self.wt, "add", "--sparse", "-A", check=False)
+        p = git_alone(self.wt, "add", "--sparse", "-A", check=False)
         if p.returncode != 0:  # git before 2.34 has no --sparse
-            p = git(self.wt, "add", "-A", check=False)
+            p = git_alone(self.wt, "add", "-A", check=False)
         if p.returncode != 0:
             return "could not stage the log: " + p.stderr.strip()[:300]
-        if git(self.wt, "diff", "--cached", "--quiet", check=False).returncode != 0:
-            p = git(self.wt, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message, check=False)
+        if git_alone(self.wt, "diff", "--cached", "--quiet", check=False).returncode != 0:
+            p = git_alone(self.wt, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message, check=False)
             if p.returncode != 0:
                 return "could not commit the log: " + (p.stderr or p.stdout).strip()[:300]
         if not push or not self.repo.has_remote:
@@ -371,13 +385,13 @@ class Store:
         if self.withdrawn():
             return "somebody deleted this relay's log from the remote"
         ref = f"{self.lb}:{self.lb}"
-        p = git(self.wt, "push", "-q", "origin", ref, check=False)
+        p = git_alone(self.wt, "push", "-q", "origin", ref, check=False)
         if p.returncode != 0:
             self.sync(push=False)
-            p = git(self.wt, "push", "-q", "origin", ref, check=False)
+            p = git_alone(self.wt, "push", "-q", "origin", ref, check=False)
         if p.returncode != 0:
             return p.stderr.strip()[:300] or "push failed"
-        git(self.repo.top, "update-ref", self._remote_ref, f"refs/heads/{self.lb}", check=False)
+        git_alone(self.repo.top, "update-ref", self._remote_ref, f"refs/heads/{self.lb}", check=False)
         self.withdrawn()  # notes that it is shared now
         return None
 
@@ -389,12 +403,12 @@ class Store:
             return None
         try:
             return checked(json.loads(text))
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise RelayError(f"This relay's log cannot be used: {str(e)[:200]}.") from e
 
     def refuse_links(self) -> None:
         """Relay never writes a symlink here. One that somebody pushed could point at any file on this machine."""
-        p = git(self.wt, "ls-files", "-s", check=False)
+        p = git_alone(self.wt, "ls-files", "-s", check=False)
         if any(line.startswith("120000") for line in p.stdout.splitlines()):
             raise RelayError("This relay's log cannot be used: it contains a symbolic link, which relay never writes.")
 
@@ -414,8 +428,9 @@ class Store:
         bid = re.sub(r"[^0-9a-f]", "", bid.lower())
         if len(bid) < 6:
             raise RelayError("Give the blob id shown in the log, e.g. recall(id='ab12cd34ef567890').")
-        matches = list((self.wt / "blobs" / bid[:2]).glob(f"{bid}*.txt"))
-        if len(matches) != 1:
+        home = (self.wt / "blobs").resolve()
+        matches = [m for m in (self.wt / "blobs" / bid[:2]).glob(f"{bid}*.txt") if home in m.resolve().parents]
+        if len(matches) != 1 or matches[0].is_symlink():
             raise RelayError(f"No stored output with id {bid}.")
         return matches[0].read_text()
 

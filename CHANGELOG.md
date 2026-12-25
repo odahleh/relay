@@ -2,8 +2,25 @@
 
 ## Unreleased
 
-- **Security:** text from the shared log can no longer control your terminal. Control codes in a teammate's summary, message or question are removed before they are printed.
 - When a relay needs a human, everyone running `relay up` sees the question and gets a desktop notification, and can type the answer in that same terminal. Before, only the person whose agent asked saw it, and answering took a second terminal.
+
+## 0.2.1 (2026-12-26)
+
+**Security.** An independent review found ways for someone who can push to the repository to do more than relay promises. Update by running the same command again (with `uv tool install`, run `uv tool upgrade agent-relay`), and restart a `relay up` that is still running.
+
+- A branch could run code on the machine of whoever's agent picked it up: through Python files named like relay's own, through hooks in the branch's `.claude/settings.json`, or through git hooks where `core.hooksPath` is relative, as husky sets it. Relay now starts itself without looking in the project, starts Claude Code with your own settings only (`--full` brings the project's back), and runs its own git commands without hooks.
+- A symbolic link in the log could make `recall` read a file outside the repository.
+- The log could switch off `--max-turn`, and one broken log could stop every relay in the repository.
+- Relay never works on branches named like a release or an environment (`release/…`, `production`, `develop`), and does not push commits of yours that you had not pushed.
+- A secret that a commit hook printed while rejecting a commit went into the log. Many more kinds of secrets are now redacted.
+- Text from the log can no longer control your terminal.
+
+**Fixed**
+
+- When an agent asked a question on an open relay, the answer was only picked up after ten minutes. Now it is at once.
+
+**Easier**
+
 - Joining a relay shows what its task is, before your agent spends anything on it.
 - A finished relay links to GitHub's pull request form, ready to send.
 - `relay status` is in plain words: the task, who is on it, the last steps, what people said, and who spent how much. A finished relay says how the team shared the cost.

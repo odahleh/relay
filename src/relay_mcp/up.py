@@ -6,7 +6,7 @@ import json
 import os
 import shlex
 
-from .gitutil import SOURCE, RelayError, git, relay_cmd, run
+from .gitutil import SOURCE, RelayError, git, plain, relay_cmd, run
 from .listen import AGENTS, about, how_to_answer, remote_states
 from .store import Repo, _has
 
@@ -132,6 +132,7 @@ def setup(say=print, agent: str | None = None, starting: bool = False, allow=(),
 
     live = {b: s for b, s in remote_states(repo).items() if s.get("status", "active") != "done"}
     say("")
+    tell, say = say, lambda text: tell(plain(text))  # what follows quotes the shared log
     for branch, state in sorted(live.items()):
         if state.get("status") == "parked":
             notes = ((state.get("handoffs") or [{}])[-1].get("notes") or "").strip()

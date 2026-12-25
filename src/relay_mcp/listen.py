@@ -28,8 +28,8 @@ from pathlib import Path
 
 from . import codex
 from .core import MAX_GOAL, Relay, shares
-from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
-from .store import NAME, Repo, Store, checked, own_case, safe_name
+from .gitutil import RelayError, SELF, git, git_alone, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
+from .store import BRANCH, NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
 PICKUP_PROMPT = (
@@ -145,6 +145,8 @@ def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
     for gone in [k for k in _states if k[0] == str(repo.top) and k[1].startswith(prefix) and k[1] not in {r.split(" ")[0] for r in rows}]:
         del _states[gone]
     for ref, sha in (r.split(" ") for r in rows):
+        if not BRANCH.fullmatch(ref[len(prefix):]):
+            continue
         hit = _states.get((str(repo.top), ref, me))
         if hit and hit[0] == sha:
             states[ref[len(prefix):]] = copy.deepcopy(hit[1])
@@ -154,15 +156,15 @@ def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
             continue
         try:
             state = own_case(checked(json.loads(p.stdout)), me)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             if on_bad:
                 on_bad(ref[len(prefix):], str(e))
             continue
         if state.get("open"):  # people who joined count at once, even if the driver vanished before writing them down
             names = git(repo.top, "ls-tree", "--name-only", ref, "joins/", check=False).stdout.split("\n")
             for who in (n[len("joins/"):-len(".json")] for n in names if n.endswith(".json")):
-                if NAME.fullmatch(who) and who not in state.setdefault("rotation", []):
-                    state["rotation"].append(who)
+                if NAME.fullmatch(who) and who not in (state.get("rotation") or []):
+                    state["rotation"] = [*(state.get("rotation") or []), who]
         _states[(str(repo.top), ref, me)] = (sha, copy.deepcopy(state))
         states[ref[len(prefix):]] = state
     return states
@@ -216,7 +218,7 @@ def agent_folder(repo: Repo, branch: str) -> Path:
 def workdir(repo: Repo, branch: str) -> Path:
     """Where the agent runs: wherever the branch is checked out, else a dedicated worktree."""
     current, found = None, None
-    for line in git(repo.top, "worktree", "list", "--porcelain").stdout.splitlines():
+    for line in git_alone(repo.top, "worktree", "list", "--porcelain").stdout.splitlines():
         if line.startswith("worktree "):
             current = line[9:]
         elif line == f"branch refs/heads/{branch}":
@@ -224,21 +226,32 @@ def workdir(repo: Repo, branch: str) -> Path:
     if found:
         return Path(found)
     path = agent_folder(repo, branch)
-    git(repo.top, "worktree", "prune", check=False)
+    git_alone(repo.top, "worktree", "prune", check=False)
     if (path / ".git").exists():  # set aside after my last turn, with whatever was installed in it
-        git(path, "rebase", "--abort", check=False)  # if that turn was killed while catching up with the remote
-        git(path, "switch", "-q", branch)
+        git_alone(path, "rebase", "--abort", check=False)  # if that turn was killed while catching up with the remote
+        git_alone(path, "switch", "-q", branch)
         return path
     if repo.has_remote:
         git(repo.top, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     if git(repo.top, "show-ref", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
-        git(repo.top, "worktree", "add", "-q", path, branch)
+        git_alone(repo.top, "worktree", "add", "-q", path, branch)
     else:
-        git(repo.top, "worktree", "add", "-q", "-b", branch, path, f"origin/{branch}")
+        git_alone(repo.top, "worktree", "add", "-q", "-b", branch, path, f"origin/{branch}")
     if (path / ".gitmodules").exists():
         git(path, "submodule", "update", "-q", "--init", "--recursive", check=False)
     return path
+
+
+def _has_own_work(repo: Repo, branch: str, state: dict) -> bool:
+    """Commits on this machine's copy of the branch that neither the remote nor the relay has: this person's, unpublished."""
+    if not repo.has_remote or git(repo.top, "show-ref", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode:
+        return False
+    git(repo.top, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
+    known = {state.get("base_sha"), *(c.get("code_sha") for c in state.get("checkpoints") or [])} - {None, ""}
+    known = [k for k in known if git(repo.top, "cat-file", "-e", f"{k}^{{commit}}", check=False).returncode == 0]
+    p = git(repo.top, "log", "--format=%H %(trailers:key=Relay-Checkpoint,valueonly,separator=%x2C)", f"refs/heads/{branch}", "--not", "--remotes=origin", *known, check=False)
+    return any(not row.partition(" ")[2].strip() for row in p.stdout.splitlines())
 
 
 def prepare(repo: Repo, wd: Path, opts: Options, log_path: Path) -> str:
@@ -281,7 +294,7 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
         cmd = shlex.split(custom)
         env["RELAY_PROMPT"] = prompt
     else:
-        server = {"command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"], "env": ours}
+        server = {"command": SELF[0], "args": [*SELF[1:], "mcp"], "env": ours}
     if not custom and opts.agent == "codex":
         rollout = next(iter(codex.rollouts(wd, within=7 * 86400)), None) if resume else None
         cmd = codex.command(wd, prompt, server, codex.thread_id(rollout) if rollout else "", opts.full, opts.agent_args)
@@ -300,11 +313,13 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
         cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay", *(f"Bash({c}:*)" for c in opts.allow)]
         # Turns are measured when the agent calls relay. This tells one that has not called for a long time.
-        hook = {"type": "command", "command": f"{shlex.quote(sys.executable)} -m relay_mcp.cli hook", "timeout": 20}
+        hook = {"type": "command", "command": shlex.join([*SELF, "hook"]), "timeout": 20}
         cmd += ["--settings", json.dumps({"hooks": {"PostToolUse": [{"hooks": [hook]}]}})]
         if not opts.full:
             # Every tool description is paid for on a cold pickup, and again (cached) on every call after it.
-            cmd += ["--strict-mcp-config", "--tools", CORE_TOOLS]
+            # The project's own settings can name hooks, which Claude Code runs here without asking, and whoever can
+            # push to the branch can write them.
+            cmd += ["--strict-mcp-config", "--tools", CORE_TOOLS, "--setting-sources", "user"]
         cmd += opts.agent_args
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a") as log:
@@ -387,13 +402,13 @@ def kick_off(goal: str, turn: int | None = None) -> str:
     except BaseException:  # also Ctrl-C: leave nothing half-started behind
         made = made or Repo().branch
         if before and made != before:
-            git(repo.top, "switch", "-q", before, check=False)
+            git_alone(repo.top, "switch", "-q", before, check=False)
             _discard(repo, made, head)
         elif before and not had_log:
             _discard(repo, before, "")
         raise
     if before and before != made:
-        git(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
+        git_alone(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
     return made
 
 
@@ -401,7 +416,7 @@ def _discard(repo: Repo, branch: str, head: str) -> None:
     """Take back a relay that failed to start moments ago: only its log, and its branch if nothing is on it."""
     other = copy.copy(repo)
     other.branch = branch
-    git(repo.top, "worktree", "remove", "--force", Store(other).wt, check=False)
+    git_alone(repo.top, "worktree", "remove", "--force", Store(other).wt, check=False)
     git(repo.top, "branch", "-D", f"relay-log/{branch}", check=False)
     git(repo.top, "push", "-q", "origin", "--delete", f"relay-log/{branch}", check=False)
     if git(repo.top, "rev-parse", f"refs/heads/{branch}", check=False).stdout.strip() == head:
@@ -414,7 +429,7 @@ def what_now(repo: Repo, branch: str) -> str:
     url = git(repo.top, "remote", "get-url", "origin", check=False).stdout.strip()
     m = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
     pr = f"\nOpen a pull request: https://github.com/{m[1]}/pull/new/{branch}" if m else ""
-    return f"The code is on `{branch}`.{pr}\nLook at it here: git fetch && git switch {branch}"
+    return f"The code is on `{branch}`.{pr}\nLook at it here: git fetch && git switch {shlex.quote(branch)}"
 
 
 def notify(title: str, text: str) -> None:
@@ -569,7 +584,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             repo.save_local(loc)
             old = agent_folder(repo, branch)
             if (old / ".git").exists() and not git(old, "status", "--porcelain", check=False).stdout.strip():
-                git(repo.top, "worktree", "remove", "--force", old, check=False)
+                git_alone(repo.top, "worktree", "remove", "--force", old, check=False)
         return 0
     info = loc.setdefault("listen", {}).setdefault(branch, {})
     mine = state.get("driver") == me
@@ -589,7 +604,8 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                 info["joined"] = True
                 repo.save_local(loc)
         if status == "parked":
-            nxt, rot = state.get("next"), state.get("rotation") or []
+            asked = (state.get("handoffs") or [{}])[-1].get("from")
+            nxt, rot = state.get("next") or asked, state.get("rotation") or []
             if nxt == me or (me in rot and state.get("mode") == "round_robin"):
                 replies = relay_on(repo, branch).unread_mark()
                 if not replies:
@@ -608,13 +624,20 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             if info.get("session") and ours:
                 reason, resume = "continuing your unattended turn", True
         else:
-            reason = my_turn(state, me, time.time(), opts.grace, opts.stale)
+            named = me in (state.get("rotation") or []) or me in (state.get("members") or []) or state.get("next") == me
+            reason = my_turn(state, me, time.time(), opts.grace, opts.stale) if named or not opts.named_only else None
         if not reason:
             return 0
         other = copy.copy(repo)
         other.branch = branch
-        if other.is_default_branch():  # `start` never does this; only a hand-made log can ask for it
-            raise RelayError("a relay never works on the default branch")
+        if other.is_shared_branch():  # `start` never does this; only a hand-made log can ask for it
+            raise RelayError("a relay never works on the default branch, or on one that looks like a release or environment")
+        if not info.get("session") and _has_own_work(repo, branch, state):  # before my agent has ever worked on it
+            if info.get("told_own_work") != state.get("stretch"):
+                emit("skipped", branch, f"{reason}, but your local `{branch}` has commits you never pushed, and the agent would push them. Push them yourself (or move them to another branch), and the agent starts by itself.")
+                info["told_own_work"] = state.get("stretch")
+                repo.save_local(loc)
+            return 0
         pid_path = repo.relay_dir / "listen" / (safe_name(branch) + ".pid")
         orphan = noted_process(pid_path)
         if orphan:  # an earlier listener was killed and left its agent working; a second one would fight it
@@ -638,7 +661,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                     repo.save_local(loc)
                 return 0
             # Leftovers from a turn of my agent's that was interrupted and taken over. Keep them, out of the way.
-            git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
+            git_alone(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
             emit("stashed", branch, f"stashed what an interrupted turn of your agent left in {wd} (see it with: git stash show -p)")
         # The same situation as the last time I acted means the agent made no progress.
         saved = sum(c.get("code_committed") is not False for c in state.get("checkpoints") or [])
@@ -749,10 +772,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         if git(wd, "status", "--porcelain", check=False).stdout.strip():
             emit("leftover", branch, f"the agent left uncommitted changes in {wd}. They are NOT on the branch; commit and push them by hand if they matter.", path=str(wd))
         elif after.get("status", "active") == "done" or not after:
-            git(repo.top, "worktree", "remove", "--force", wd, check=False)
+            git_alone(repo.top, "worktree", "remove", "--force", wd, check=False)
         else:
             # Free the branch so the person can check it out themselves, but keep the folder and what is installed in it.
-            git(wd, "switch", "-q", "--detach", check=False)
+            git_alone(wd, "switch", "-q", "--detach", check=False)
     who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
     status_after = after.get("status", "active")
     last = (after.get("handoffs") or [{}])[-1]
@@ -877,8 +900,8 @@ def _waiting() -> None:
         if live:
             s = live[0][1]
             cps = s.get("checkpoints") or []
-            who = f"@{s['driver']} is working" if s.get("driver") else f"waiting for @{s['next']}" if s.get("next") else "nobody is driving"
-            what = f"{who} on “{s.get('goal', '')[:40]}”" + (f" · last checkpoint: {cps[-1]['summary'][:50]}" if len(cps) > 1 else "")
+            who = "waiting for somebody's answer" if s.get("status") == "parked" else f"@{s['driver']} is working" if s.get("driver") else f"waiting for @{s['next']}" if s.get("next") else "nobody is driving"
+            what = f"{who} on “{s.get('goal', '')[:40]}”" + (f" · last checkpoint: {cps[-1]['summary'][:50]}" if len(cps) > 1 and s.get("status") != "parked" else "")
         _line(f"{what} · checked {time.strftime('%H:%M:%S')}")
 
 
@@ -903,8 +926,9 @@ def listen(opts: Options, once: bool = False, say=_say, started: bool = False) -
                 return 0
             try:
                 rest(repo, pause(opts, repo.me(), repo), say)
-            except RelayError as e:
+            except Exception as e:  # a wait that goes wrong must not end the listener, or spin
                 say(f"error: {e}")
+                time.sleep(opts.interval)
     except KeyboardInterrupt:
         return 0
     finally:

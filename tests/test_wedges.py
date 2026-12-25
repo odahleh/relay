@@ -92,7 +92,7 @@ def test_someone_else_continues_when_the_person_who_asked_is_gone(world, monkeyp
     start_round_robin(world)
     listen_as(world, monkeypatch, "bob", "park")
     sh(world.a, "git", "switch", "-q", "main")
-    assert listen_as(world, monkeypatch, "alice", "finish", grace=0) == (0, [])  # nobody answered yet
+    assert listen_as(world, monkeypatch, "alice", "finish", grace=0)[0] == 0  # nobody answered yet
     _say(world, "blue")
     assert listen_as(world, monkeypatch, "alice", "finish", grace=600)[0] == 0
     time.sleep(1.1)
