@@ -26,7 +26,7 @@ flowchart LR
   C -- turn used up --> S
 ```
 
-1. The driving agent works and checkpoints. At the first checkpoint after its turn reaches the quantum, it hands off to the next person in the rotation. A turn is never cut off mid-step.
+1. The driving agent works and checkpoints. At the first checkpoint after its turn reaches the quantum, it hands off to the next person in the rotation. Using up a turn never cuts the agent off mid-step; only a run longer than `--timeout` (two hours) is stopped.
 2. That person's listener notices and starts an agent on **their** account. It runs in a separate worktree under `~/.relay/work/`, so their own checkout is not touched; if they already have the relay's branch checked out and clean, it runs there.
 3. That agent loads the goal, the handoff notes, every checkpoint, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
 
@@ -82,6 +82,14 @@ Or allow them for everyone in the project's committed `.claude/settings.json`, f
 Claude Code only honours that file in a folder you have trusted, so open Claude Code in your clone once and accept the prompt; the listener tells you if the rules were ignored. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
 
 Unattended agents get relay's tools and the coding ones (read, edit, write, search, run), not subagents, web search, skills or your other MCP servers: every tool description is paid for at each pickup and again on every call. If a task needs them, use `relay up --full`.
+
+**Dependencies.** The agent works in a folder of its own under `~/.relay/work/`, so that your checkout stays yours. It is a fresh checkout: nothing git ignores is in it, such as `node_modules` or `.env`. `--setup` prepares it before each of your turns, and the folder is kept until the relay finishes, so an install is only slow once. Your own checkout is in `$RELAY_MAIN`:
+
+```sh
+relay up --setup 'npm install && cp "$RELAY_MAIN/.env" .' --allow "npm test"
+```
+
+**A limit of your own.** Whoever starts a relay sets the turn size. `--max-turn` is the most your agent spends on one turn regardless (default 2,000,000 units, five default turns).
 
 Codex runs in its own `workspace-write` sandbox: it can run commands, which can only write inside the project and have no network. Relay's own commits and pushes happen outside that sandbox.
 

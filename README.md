@@ -78,7 +78,7 @@ Relay treats the task like a thread and your accounts like cores.
 | **Core** | A teammate's account; each pays for the time it runs |
 | **Time slice** | A turn, sized in units of usage |
 | **Context switch** | A handoff. The next agent loads the goal, every checkpoint and the recent work |
-| **Shared memory** | The full session log on a git branch. Nothing is summarized away |
+| **Shared memory** | The session log on a git branch, not just a summary. Search it, or read any step in full |
 | **Blocked** | Needs a human: the agent asks in the thread and waits for a reply |
 
 ## Fair questions
@@ -94,7 +94,7 @@ Most of what a long session spends goes on re-reading its own growing context on
 
 The single agent also wrote more, so don't read this as "relay is cheaper". Read it as: handoffs did not double the bill. On short tasks they do show: with turns set very small, a six-step toy task cost about twice as much as one agent alone. (A unit is one input token's worth of price; [details](docs/guide.md#budgets-and-units).)
 
-**Isn't this account sharing?** No. Everyone uses their own login on their own machine, running the official program. Relay never sees a password or token and has no server; what is shared is the work, through your git remote. It is still automation on your account, though, so check that your plan's terms fit how you use it. API keys work too.
+**Isn't this account sharing?** No. Everyone uses their own login on their own machine, running the official program. Relay never asks for a login and has no server; what is shared is the work, through your git remote. It is still automation on your account, though, so check that your plan's terms fit how you use it. API keys work too.
 
 **Why not one agent and a good handoff note?** For a task that fits in one person's budget, do that. Relay is for the ones that don't. It does the parts people skip: writing the note, pushing the half-done work, noticing whose turn it is, and keeping the full log searchable so the next agent doesn't retry what already failed.
 
@@ -104,9 +104,9 @@ The single agent also wrote more, so don't read this as "relay is cheaper". Read
 
 ## Before you use it
 
-- **It pushes to your repository.** Each checkpoint commits the whole working copy to the feature branch, and the agent's conversation goes to a `relay-log/<branch>` branch that anyone with repo access can read. Secret redaction is best-effort. See [SECURITY.md](SECURITY.md).
+- **It pushes to your repository.** Each checkpoint commits the whole working copy to the feature branch, and the agent's conversation goes to a `relay-log/<branch>` branch that anyone who can read the repository can read. On a public repository, that is everyone. Secret redaction is best-effort. See [SECURITY.md](SECURITY.md).
 - **Teammates steer your agent.** Relay with people you would give push access to.
-- **Let it run your tests.** Unattended Claude Code agents can edit files but not run commands until you say which: `relay up --allow "npm test"`.
+- **Let it run your tests.** Unattended Claude Code agents can edit files but not run commands until you say which: `relay up --allow "npm test"`. They work in a fresh checkout of their own, so if your project needs its dependencies installed, add `--setup "npm ci"`.
 - **It is new.** Tested on small real tasks, 16-stage builds with live agents, and a suite of failure cases. Its work arrives on a branch, so review it like any other.
 
 ## More

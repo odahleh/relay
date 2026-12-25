@@ -76,8 +76,7 @@ def test_the_listener_leaves_a_persons_own_session_alone(world, monkeypatch):
     wd = next((world.tmp / "relay-home" / "work").glob("*/*"), world.b)
     monkeypatch.setenv("RELAY_USER", "bob")
     monkeypatch.delenv("RELAY_SESSION_ID", raising=False)
-    if wd == world.b:
-        sh(world.b, "git", "switch", "-q", RR)
+    sh(wd, "git", "switch", "-q", RR)
     Relay(str(wd)).pickup()
     assert listen_as(world, monkeypatch, "bob", "noop") == (0, [])
 
@@ -250,7 +249,7 @@ def test_an_agent_that_keeps_failing_passes_the_turn(world, monkeypatch):
 
 def test_an_agent_that_keeps_failing_midturn_passes_its_work_on(world, monkeypatch):
     start_round_robin(world)
-    for _ in range(4):  # picks up, then two failed tries at continuing, then passes
+    for _ in range(3):  # two failed runs, then passes
         listen_as(world, monkeypatch, "bob", "crash-midturn")
     st = state_of(world)
     assert st["status"] == "active" and st["next"] == "alice" and not st["driver"]

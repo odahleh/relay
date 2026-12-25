@@ -45,7 +45,7 @@ claude mcp add relay -- uv run --project /path/to/relay relay mcp
 
 - Adapters for more agents, so their full sessions are logged and metered: see `codex.py`.
 - A Slack thread adapter: see `thread.py`.
-- Reports from two real people on two real accounts.
+- More reports from real teams on separate accounts.
 
 ## Reporting bugs
 
