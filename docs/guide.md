@@ -75,13 +75,7 @@ Claude Code runs in its `acceptEdits` mode plus the relay tools, and whatever yo
 relay up --allow "npm test" --allow "npm run lint"
 ```
 
-Or allow them for everyone in the project's committed `.claude/settings.json`, for example:
-
-```json
-{ "permissions": { "allow": ["Bash(npm test:*)", "Bash(npm run lint)"] } }
-```
-
-Claude Code only honours that file in a folder you have trusted, so open Claude Code in your clone once and accept the prompt; the listener tells you if the rules were ignored. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
+The project's own `.claude/settings.json` does not count here: whoever can push to the branch can change it. `relay up --full` uses it anyway, together with git hooks that are part of the project (husky). Claude Code then only honours it in a folder you have trusted, so open Claude Code in your clone once and accept the prompt. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
 
 Unattended agents get relay's tools and the coding ones (read, edit, write, search, run), not subagents, web search, skills or your other MCP servers: every tool description is paid for at each pickup and again on every call. If a task needs them, use `relay up --full`.
 

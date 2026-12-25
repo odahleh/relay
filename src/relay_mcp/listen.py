@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import codex
 from .core import MAX_GOAL, Relay, shares
-from .gitutil import RelayError, SELF, git, git_alone, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
+from .gitutil import RelayError, SELF, git, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
 from .store import BRANCH, NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
@@ -218,7 +218,7 @@ def agent_folder(repo: Repo, branch: str) -> Path:
 def workdir(repo: Repo, branch: str) -> Path:
     """Where the agent runs: wherever the branch is checked out, else a dedicated worktree."""
     current, found = None, None
-    for line in git_alone(repo.top, "worktree", "list", "--porcelain").stdout.splitlines():
+    for line in git(repo.top, "worktree", "list", "--porcelain").stdout.splitlines():
         if line.startswith("worktree "):
             current = line[9:]
         elif line == f"branch refs/heads/{branch}":
@@ -226,18 +226,18 @@ def workdir(repo: Repo, branch: str) -> Path:
     if found:
         return Path(found)
     path = agent_folder(repo, branch)
-    git_alone(repo.top, "worktree", "prune", check=False)
+    git(repo.top, "worktree", "prune", check=False)
     if (path / ".git").exists():  # set aside after my last turn, with whatever was installed in it
-        git_alone(path, "rebase", "--abort", check=False)  # if that turn was killed while catching up with the remote
-        git_alone(path, "switch", "-q", branch)
+        git(path, "rebase", "--abort", check=False)  # if that turn was killed while catching up with the remote
+        git(path, "switch", "-q", branch)
         return path
     if repo.has_remote:
         git(repo.top, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     if git(repo.top, "show-ref", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
-        git_alone(repo.top, "worktree", "add", "-q", path, branch)
+        git(repo.top, "worktree", "add", "-q", path, branch)
     else:
-        git_alone(repo.top, "worktree", "add", "-q", "-b", branch, path, f"origin/{branch}")
+        git(repo.top, "worktree", "add", "-q", "-b", branch, path, f"origin/{branch}")
     if (path / ".gitmodules").exists():
         git(path, "submodule", "update", "-q", "--init", "--recursive", check=False)
     return path
@@ -281,14 +281,22 @@ def dedicated(wd: Path) -> bool:
     return (home / "work").resolve() in wd.resolve().parents
 
 
+CACHE_CHOICES = ("FORCE_PROMPT_CACHING_5M", "ENABLE_PROMPT_CACHING_1H", "CLAUDE_CODE_PROMPT_CACHE_TTL")  # this person has decided
+
+
 def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str, expect: str = "", pid_path: Path | None = None, tick=None) -> int:
     # Do not leak this process's own agent session into the child.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k == "CLAUDE_CONFIG_DIR"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k in ("CLAUDE_CONFIG_DIR", *CACHE_CHOICES)}
     ours = {
         "RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me,
         "RELAY_UNATTENDED": "1", "RELAY_MAX_TURN": str(opts.max_turn), "RELAY_EXPECT": expect, "RELAY_AGENT": opts.agent if opts.agent in AGENTS else "other",
+        **({"RELAY_FULL": "1"} if opts.full else {}),
     }
     env.update(ours)
+    if not any(k in os.environ for k in CACHE_CHOICES):
+        # On a subscription Claude Code keeps its prompt cache for an hour, and writing that costs 2 instead of 1.25.
+        # It pays off when somebody comes back after a break; an unattended agent hardly ever waits five minutes.
+        env["FORCE_PROMPT_CACHING_5M"] = "1"
     custom = os.environ.get("RELAY_AGENT_CMD")
     if custom:
         cmd = shlex.split(custom)
@@ -402,13 +410,13 @@ def kick_off(goal: str, turn: int | None = None) -> str:
     except BaseException:  # also Ctrl-C: leave nothing half-started behind
         made = made or Repo().branch
         if before and made != before:
-            git_alone(repo.top, "switch", "-q", before, check=False)
+            git(repo.top, "switch", "-q", before, check=False)
             _discard(repo, made, head)
         elif before and not had_log:
             _discard(repo, before, "")
         raise
     if before and before != made:
-        git_alone(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
+        git(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
     return made
 
 
@@ -416,7 +424,7 @@ def _discard(repo: Repo, branch: str, head: str) -> None:
     """Take back a relay that failed to start moments ago: only its log, and its branch if nothing is on it."""
     other = copy.copy(repo)
     other.branch = branch
-    git_alone(repo.top, "worktree", "remove", "--force", Store(other).wt, check=False)
+    git(repo.top, "worktree", "remove", "--force", Store(other).wt, check=False)
     git(repo.top, "branch", "-D", f"relay-log/{branch}", check=False)
     git(repo.top, "push", "-q", "origin", "--delete", f"relay-log/{branch}", check=False)
     if git(repo.top, "rev-parse", f"refs/heads/{branch}", check=False).stdout.strip() == head:
@@ -581,10 +589,11 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             last = (state.get("handoffs") or [{}])[-1]
             emit("finished", branch, f"finished by @{last.get('from')}." + ("" if state.get("parent") else f" It took {shares(state.get('people') or {})}. {what_now(repo, branch)}"), notes=last.get("notes") or "")
             seen["told_done"] = True
+            seen.pop("session", None)  # what is on that branch from here on is the person's own
             repo.save_local(loc)
             old = agent_folder(repo, branch)
             if (old / ".git").exists() and not git(old, "status", "--porcelain", check=False).stdout.strip():
-                git_alone(repo.top, "worktree", "remove", "--force", old, check=False)
+                git(repo.top, "worktree", "remove", "--force", old, check=False)
         return 0
     info = loc.setdefault("listen", {}).setdefault(branch, {})
     mine = state.get("driver") == me
@@ -631,8 +640,12 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         other = copy.copy(repo)
         other.branch = branch
         if other.is_shared_branch():  # `start` never does this; only a hand-made log can ask for it
-            raise RelayError("a relay never works on the default branch, or on one that looks like a release or environment")
-        if not info.get("session") and _has_own_work(repo, branch, state):  # before my agent has ever worked on it
+            if not info.get("told_shared"):
+                emit("skipped", branch, "a relay never works on the default branch, or on one that looks like a release or environment")
+                info["told_shared"] = True
+                repo.save_local(loc)
+            return 0
+        if not (info.get("session") and info.get("relay") == state.get("created_at")) and _has_own_work(repo, branch, state):  # before my agent has ever worked on it
             if info.get("told_own_work") != state.get("stretch"):
                 emit("skipped", branch, f"{reason}, but your local `{branch}` has commits you never pushed, and the agent would push them. Push them yourself (or move them to another branch), and the agent starts by itself.")
                 info["told_own_work"] = state.get("stretch")
@@ -661,7 +674,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                     repo.save_local(loc)
                 return 0
             # Leftovers from a turn of my agent's that was interrupted and taken over. Keep them, out of the way.
-            git_alone(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
+            git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
             emit("stashed", branch, f"stashed what an interrupted turn of your agent left in {wd} (see it with: git stash show -p)")
         # The same situation as the last time I acted means the agent made no progress.
         saved = sum(c.get("code_committed") is not False for c in state.get("checkpoints") or [])
@@ -709,7 +722,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     if not resume:
         if not dedicated(wd):  # it was clean just now, so whatever is found there afterwards is the agent's
             info["agent_ran_here"] = True
-        info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
+        info.update(session=str(uuid.uuid4()), relay=state.get("created_at"), stretch=state.get("stretch", 0) + (0 if mine else 1))
     repo.save_local(loc)
     log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
     emit("started", branch, f"{reason}: your agent is working (log: {_near(repo, log_path)})", reason=reason, log=str(log_path), path=str(wd))
@@ -729,7 +742,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     loc.setdefault("listen", {}).setdefault(branch, {}).update(failed=code != 0, tries=info.get("tries", 0) + 1)
     info.update(loc["listen"][branch])
     repo.save_local(loc)
-    if UNTRUSTED in output and not info.get("warned_trust"):
+    if opts.full and UNTRUSTED in output and not info.get("warned_trust"):
         emit(
             "warning", branch,
             "note: Claude Code ignored this project's allowed commands because you have not "
@@ -772,10 +785,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         if git(wd, "status", "--porcelain", check=False).stdout.strip():
             emit("leftover", branch, f"the agent left uncommitted changes in {wd}. They are NOT on the branch; commit and push them by hand if they matter.", path=str(wd))
         elif after.get("status", "active") == "done" or not after:
-            git_alone(repo.top, "worktree", "remove", "--force", wd, check=False)
+            git(repo.top, "worktree", "remove", "--force", wd, check=False)
         else:
             # Free the branch so the person can check it out themselves, but keep the folder and what is installed in it.
-            git_alone(wd, "switch", "-q", "--detach", check=False)
+            git(wd, "switch", "-q", "--detach", check=False)
     who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
     status_after = after.get("status", "active")
     last = (after.get("handoffs") or [{}])[-1]

@@ -146,7 +146,14 @@ def command(wd: Path, prompt: str, server: dict, resume: str, full: bool, extra:
     }
     if not full:
         config["features.multi_agent"] = False
-        for name in _other_servers(wd):
+        alone = []
+        if os.path.lexists(wd / ".codex"):
+            # The branch brings Codex settings, which can name programs to start. Codex would use them if this person
+            # trusted their clone, but whoever can push to the branch can write them.
+            config["projects"] = {os.path.realpath(wd): {"trust_level": "untrusted"}}
+            alone = ["-c", f"projects={_toml(config['projects'])}"]
+            prompt += "\n\nIf this folder has an AGENTS.md, read it first and follow it."  # Codex skips that too now
+        for name in _other_servers(wd, alone):
             config[f"mcp_servers.{json.dumps(name) if not name.replace('-', '').replace('_', '').isalnum() else name}.enabled"] = False
     cmd = ["codex", "exec", *(["resume"] if resume else [])]
     for k, v in config.items():
@@ -154,9 +161,9 @@ def command(wd: Path, prompt: str, server: dict, resume: str, full: bool, extra:
     return [*cmd, *extra, *([resume] if resume else []), prompt]
 
 
-def _other_servers(wd: Path) -> list[str]:
+def _other_servers(wd: Path, settings: list[str]) -> list[str]:
     try:
-        rows = json.loads(run(["codex", "mcp", "list", "--json"], wd, check=False).stdout)
+        rows = json.loads(run(["codex", *settings, "mcp", "list", "--json"], wd, check=False).stdout)
         return [r["name"] for r in rows if r.get("enabled") and r["name"] != "relay"]
     except (RelayError, ValueError, KeyError, TypeError, OSError):
         return []
