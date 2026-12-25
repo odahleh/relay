@@ -8,7 +8,7 @@
 
 - `--setup "npm ci"` prepares the agent's own folder, which is now kept between turns, and `--max-turn` limits what your agent spends on one turn. Submodules are checked out.
 
-- Dead ends are kept: agents report what they tried and why it failed, and every later agent is shown the whole list, not only the last person's notes. `relay status` shows it too.
+- What teammates say holds for the whole relay: every agent that picks up sees their messages word for word. Before, only the agent working at that moment saw them, and after a few handoffs the details were gone. In our tests that made an agent stop and ask for rules the team had already given.
 
 From measuring handoffs.
 

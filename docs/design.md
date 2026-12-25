@@ -40,6 +40,19 @@ An earlier idea was to store references to commits and regenerate output from gi
 
 `state.json` names one driver. `pickup` refuses while someone else holds the seat, unless forced. `checkpoint` and `end` refuse for anyone but the driver.
 
+## What a handoff carries
+
+We ran real relays of three and four turns and then gave the last turn different versions of the pickup, on Sonnet, with hidden tests for the result (about 150 runs on five small tasks):
+
+| The pickup shows | What happened |
+| --- | --- |
+| The goal and the code only | Fine when the code says it all. When teammates had given rules in the thread, every run broke some (0 of 11), and some made up prices and called the task finished |
+| Plus the last person's notes | Usually right, but details fade: after four handoffs the notes said "shipping rules" without the rules. Agents searched the log for them, and 1 of 12 stopped to ask the team again |
+| Plus everyone's earlier notes | No better: the details were already missing from them |
+| Plus what teammates said, word for word | Right in all 24 runs, for about 20% less than with the last notes alone. **This is what relay does** |
+
+Two ideas did not earn a place. A separate list of dead ends made no difference: no agent repeated a failed attempt with or without it, because the notes and `recall` already covered them. Notes in terse shorthand, or with code excerpts or the last diff added, were not reliably cheaper than plain prose.
+
 ## Round robin
 
 `start(quantum_units=…, teammates=[…])` fixes a rotation and a turn size. Every relay tool reports how far through the quantum the current turn is; once it is reached the agent is told to hand off, and a handoff picks the next person in the rotation. There is no hard cap and no fairness accounting beyond the rotation: a turn ends at the first checkpoint after the quantum. If nobody else can take the next turn, because they have not joined or have run out, an unattended agent hands off to a fresh session of the same person.
