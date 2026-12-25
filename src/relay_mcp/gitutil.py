@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from datetime import datetime, timezone
 
@@ -13,7 +14,7 @@ class RelayError(Exception):
 def run(args, cwd, check=True, input=None):
     try:
         p = subprocess.run(
-            [str(a) for a in args], cwd=str(cwd), input=input, capture_output=True, text=True
+            [str(a) for a in args], cwd=str(cwd), input=input, capture_output=True, text=True, errors="replace"
         )
     except FileNotFoundError:
         raise RelayError(f"`{args[0]}` is not installed or not on PATH.")
@@ -25,6 +26,29 @@ def run(args, cwd, check=True, input=None):
 
 def git(cwd, *args, check=True, input=None):
     return run(["git", *args], cwd, check=check, input=input)
+
+
+def _started(pid: int) -> str:
+    """When a process started, so a recycled process id is not mistaken for ours. "" if it is gone."""
+    try:
+        return run(["ps", "-o", "lstart=", "-p", str(pid)], ".", check=False).stdout.strip()
+    except RelayError:
+        return ""
+
+
+def note_process(path, pid: int) -> None:
+    path.write_text(f"{pid}\n{_started(pid)}")
+
+
+def noted_process(path) -> int:
+    """The process id noted in this file if that same process is still running, else 0."""
+    try:
+        pid, _, started = path.read_text().partition("\n")
+        pid = int(pid)
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return 0
+    return pid if not started.strip() or _started(pid) == started.strip() else 0
 
 
 def now_iso() -> str:

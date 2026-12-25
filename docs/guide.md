@@ -35,7 +35,7 @@ flowchart LR
 | | |
 | --- | --- |
 | **Someone is away** | If the next person's listener does not pick up within 10 minutes (`--grace`), the person after them steps in. Never the person who just handed off: with two people, the relay waits. |
-| **A push fails** | The handoff is kept on that machine and goes out with the next relay command or listener poll. The thread is only told once the push has happened. `relay status` shows `NOT PUSHED` until then. |
+| **A push fails** | Code goes first: while the remote cannot be reached, a turn cannot end, and the agent is told to try again. If only the log fails to go out, the handoff is kept on that machine and goes out with the next relay command or listener poll. The thread is only told once the push has happened. `relay status` shows `NOT PUSHED` until then. |
 | **The driver goes quiet** | If the driver has not checkpointed for 30 minutes (`--stale`), say because their laptop went to sleep, the next person takes over from the last checkpoint. Work after that checkpoint stays on the first machine, stashed. |
 | **Someone runs out of usage** | When an unattended agent hits its account's usage limit, the listener passes the turn on, with work in progress committed, and that person sits out for an hour (`--cooldown`). In your own session, run `relay pass`. |
 
@@ -43,6 +43,7 @@ flowchart LR
 
 | | |
 | --- | --- |
+| **Claude Code cannot start** | If someone's Claude Code is logged out or missing, their turn passes to the next person and their listener says what to run. With nobody else around, it waits and tries again. |
 | **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
 | **It gets stuck** | If an unattended agent exits twice without progress, the relay parks itself and says so in the thread. |
 | **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
@@ -146,8 +147,8 @@ Five tools, so the relay itself costs little context. People use the `relay` com
 - **Commit hooks apply to checkpoints.** A hook that reformats and rejects is retried once. If it still rejects, the agent cannot hand off until the code commits; unattended, it parks and says where the work is.
 - **Checkpoints run `git add -A`** on your feature branch. Keep secrets and junk in `.gitignore`.
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
-- **Hands-free mode needs each person's machine on** with `relay listen` running, and has only run two small real tasks so far, both on one account. Start with something low-stakes.
-- **Usage-limit detection is a text match** on the agent's error output, tested only with a stand-in agent, never against a real limit. If it misses, the relay parks for a human instead of passing on.
+- **Hands-free mode needs each person's machine on** with `relay listen` running. It has run a handful of small real tasks so far, one of them with two people on two accounts. Start with something low-stakes.
+- **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 but never against a real limit. If it misses, the relay parks for a human instead of passing on.
 - **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under 500k units waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.
 - Claude Code's transcript format is internal and may change; relay skips what it does not recognise.

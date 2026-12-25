@@ -19,6 +19,13 @@ _PATTERNS = [
     ("bearer", re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{20,}=*")),
     ("url-credentials", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@")),
     (
+        # {"password": "…"}, apiKey = '…', client_secret: "…", also inside JSON that was itself escaped
+        "quoted",
+        re.compile(
+            r"""(?i)((?:\b|_)(?:[a-z0-9_\-]*(?:secret|passwd|password|api_?key|private_?key|access_?key|auth_?token|access_?token|refresh_?token))\\*["']?\s*(?::|=(?!=))\s*\\*["'])[^\s"'\\]{8,}"""
+        ),
+    ),
+    (
         "assignment",
         re.compile(
             r"(?im)^(\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)(['\"]?)[^\s'\"]{8,}\2"
@@ -30,8 +37,9 @@ _PATTERNS = [
 def scrub(text: str) -> str:
     if not text:
         return text
+    text = text.encode("utf-8", "replace").decode("utf-8")  # half an emoji cannot be written to a file
     for name, pat in _PATTERNS:
-        if name in ("bearer", "url-credentials", "assignment"):
+        if name in ("bearer", "url-credentials", "assignment", "quoted"):
             text = pat.sub(lambda m, n=name: f"{m.group(1)}{' ' if n == 'bearer' else ':' if n == 'url-credentials' else ''}[REDACTED:{n}]{'@' if n == 'url-credentials' else ''}", text)
         else:
             text = pat.sub(f"[REDACTED:{name}]", text)

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .gitutil import RelayError, git, now_iso, parse_ts
 from .scrub import scrub
-from .store import Repo, Store, render
+from .store import Repo, Store, own_case, render, safe_name
 from .thread import GitHubThread, LocalThread, flush_outbox, parse_thread_arg
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
 
@@ -205,15 +205,18 @@ class Relay:
         return "\n".join(lines)
 
     def has_unread(self) -> bool:
-        """Are there teammate messages the driver has not seen? Does not consume them."""
+        return bool(self.unread_mark())
+
+    def unread_mark(self) -> str:
+        """Identifies the teammate messages the driver has not seen ("" for none). Does not consume them."""
         state = self._load()
         try:
             msgs, _, _ = self._thread(state).unread(
                 state.get("inbox_cursor", 0), set(state.get("members", [])) | set(state["people"])
             )
         except RelayError:
-            return False
-        return bool(msgs)
+            return ""
+        return f"{len(msgs)}@{msgs[-1].get('ts', '')}" if msgs else ""
 
     # -- trail --------------------------------------------------------------
     def _ingest(self, state: dict) -> int:
@@ -267,8 +270,10 @@ class Relay:
         state = self.store.load()
         if not state:
             raise RelayError(f"No relay found for branch `{self.repo.branch}`. Call the relay `start` tool to begin one.")
-        if state.get("open") and state.get("driver") == self.me:
-            # Listeners announce themselves with a file; the driver, who alone writes the state, lets them in.
+        own_case(state, self.me)
+        if state.get("open"):
+            # Listeners announce themselves with a file. Everyone sees them as members at once; it is written
+            # down by whoever next changes the state (the driver, or the person a turn is waiting for).
             rows = []
             for p in (self.store.wt / "joins").glob("*.json"):
                 try:
@@ -293,6 +298,8 @@ class Relay:
             raise RelayError("Give the relay a goal: what is the task?")
         if quantum_units is not None and quantum_units < 0:
             raise RelayError("quantum_units must not be negative. Omit it for the default turn size; 0 means manual handoffs only.")
+        if not r.head():
+            raise RelayError("This repository has no commits yet. Commit something first, then start the relay.")
         made_branch = None
         if r.is_default_branch():
             # A relay commits checkpoints to its branch, so it never runs on the default one: make a branch for it.
@@ -342,6 +349,7 @@ class Relay:
             self._post(state, intro, warnings)
         else:
             self._post(state, intro, warnings)
+        state["driver_session"] = os.environ.get("RELAY_SESSION_ID")
         self._open_stretch(state, include_prior=include_prior_session)
         self._inbox(state)  # start the cursor after anything already in the thread
         self.store.save(state)
@@ -361,6 +369,7 @@ class Relay:
             ),
             f"Thread: {self._thread(state).describe()}",
             self.budget_status(state)[0],
+            *(["The goal was too long and was cut. Put the full text in a file in the repository and tell your user."] if "… [cut: " in goal else []),
             "Now: work on the goal. Call `checkpoint` after each meaningful step; "
             "call end(outcome='handoff') when the budget runs low or at a natural stopping point.",
         ]
@@ -373,7 +382,15 @@ class Relay:
         if driver and driver != self.me and not force:
             raise RelayError(
                 f"@{driver} is driving this relay (since {state.get('driver_since', '?')}). "
-                "Ask them to hand off. If they are unreachable, call pickup with force=true."
+                + ("Someone got there first: stop now, without calling any other relay tool." if os.environ.get("RELAY_UNATTENDED")
+                   else "Ask them to hand off. If they are unreachable, call pickup with force=true.")
+            )
+        expected = os.environ.get("RELAY_EXPECT")
+        if force and expected and driver != self.me and expected != f"{driver or ''}:{state['stretch']}":
+            # A listener sent this agent to step in, but someone else got there while it was starting up.
+            raise RelayError(
+                f"Someone else already took this turn ({'@' + driver + ' is driving' if driver else 'and has ended it'}). "
+                "Stop now, without calling any other relay tool."
             )
         if state.get("status") == "done" and not force:
             raise RelayError("This relay is finished. Nothing to pick up (force=true reopens it).")
@@ -390,7 +407,7 @@ class Relay:
             else:
                 p = git(r.top, "pull", "-q", "--ff-only", "origin", r.branch, check=False)
                 if p.returncode != 0:
-                    warnings.append(f"Could not fast-forward `{r.branch}` from the remote: {p.stderr.strip()[:200]}")
+                    warnings.append(self._catch_up(state) or f"Could not fast-forward `{r.branch}` from the remote: {p.stderr.strip()[:200]}")
         last = state["checkpoints"][-1] if state["checkpoints"] else None
         if last and last.get("code_sha") and r.head() != last["code_sha"]:
             warnings.append(
@@ -398,6 +415,7 @@ class Relay:
                 "Make sure you have the latest code before continuing."
             )
         resuming = driver == self.me and bool(self._lb().get("started_at"))
+        state["driver_session"] = os.environ.get("RELAY_SESSION_ID")  # which listener-started agent this is, if any
         person = state["people"].setdefault(self.me, {"budget": None, "spent": 0})
         if budget_units is not None:
             person["budget"] = budget_units
@@ -422,6 +440,28 @@ class Relay:
         self.store.save(state)
         self._commit(f"relay: pickup by {self.me}", warnings)
         return context + "".join(f"\nWarning: {w}" for w in warnings)
+
+    def _catch_up(self, state: dict) -> str:
+        """The relay went on without commits that only this machine has. Set them aside and take the relay's code."""
+        r, remote = self.repo, f"refs/remotes/origin/{self.repo.branch}"
+        cps = state["checkpoints"]
+        if not cps or cps[-1]["driver"] == self.me:
+            return ""
+        if git(r.top, "fetch", "-q", "origin", f"+refs/heads/{r.branch}:{remote}", check=False).returncode != 0:
+            return ""
+        name = f"relay-rescue/{safe_name(r.branch)}-{int(time.time())}"
+        if not os.environ.get("RELAY_UNATTENDED"):  # a person's own checkout: say what to do, do not do it
+            return (
+                f"The relay went on without commits that are only on this machine. Before working, run `git branch {name}` "
+                f"to keep them, then `git reset --hard origin/{r.branch}`, and bring back what is still needed."
+            )
+        if git(r.top, "branch", name, check=False).returncode != 0:
+            return ""
+        git(r.top, "reset", "-q", "--hard", remote)
+        return (
+            f"The relay went on without commits that were only on this machine. They are kept on the local branch `{name}`, "
+            "and this checkout now has the relay's code."
+        )
 
     def _context(self, state: dict, trail_tokens: int, warnings: list[str]) -> str:
         out = [
@@ -510,7 +550,12 @@ class Relay:
                     code_sha = r.head()
                 else:
                     git(r.top, "rebase", "--abort", check=False)
-            if not pushed:
+            if not pushed and git(r.top, "ls-remote", "-q", "--heads", "origin", check=False).returncode != 0:
+                warnings.append(
+                    "Code was NOT pushed: the remote cannot be reached. It is committed on this machine; "
+                    "wait a little, then try again."
+                )
+            elif not pushed:
                 warnings.append(
                     f"Code was NOT pushed: `{r.branch}` on the remote has changes that conflict with yours. "
                     f"Run `git pull --rebase origin {r.branch}`, resolve the conflicts, then checkpoint again."
@@ -572,8 +617,13 @@ class Relay:
                 *[f"- {w}" for w in warnings],
                 "Fix that and call end again. If you cannot, call end with outcome='needs_human' and explain.",
             ])
-        if nxt and nxt not in state["members"]:
-            state["members"].append(nxt)
+        if nxt:
+            known = [*state["members"], *(state.get("rotation") or [])]
+            nxt = next((k for k in known if k.lower() == nxt.lower()), nxt)
+            if nxt not in state["members"]:
+                state["members"].append(nxt)
+            if state.get("mode") == "round_robin" and nxt not in state["rotation"]:
+                state["rotation"].append(nxt)
         sha = cp["code_sha"][:7]
         auto = state.get("mode") == "round_robin"
         if kind == "finish":
@@ -690,16 +740,36 @@ class Relay:
                 return "No events in that range."
             more = f"\n(next page: start={page[-1][1]['i'] + 1})" if len(page) == count else ""
             return "\n".join(render(s, ev) for s, ev in page) + more
+        hits = self._matches(events, query, search_outputs)
+        words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 3]
+        if not hits and len(words) > 1:  # no such phrase: events that mention every word of it
+            sets = [self._matches(events, w, search_outputs) for w in words]
+            common = set.intersection(*[{h.split("]", 1)[0] for h in s} for s in sets])
+            hits = [h for h in sets[0] if h.split("]", 1)[0] in common]
+        if not hits:
+            hint = "" if search_outputs else " Try search_outputs=true to also search stored tool output."
+            return f"No matches for '{query}'.{hint}"
+        cap = max(1, min(count, 100))
+        extra = f"\n({len(hits) - cap} more matches; narrow the query or raise count.)" if len(hits) > cap else ""
+        return "\n".join(hits[:cap]) + extra
+
+    def _matches(self, events, query: str, search_outputs: bool) -> list[str]:
         needle = query.lower()
         hits = []
         for s, _, ev in events:
             hay = ev.get("text", "") + json.dumps(ev.get("input", "")) + ev.get("tool", "")
             found = needle in hay.lower()
-            if not found and search_outputs and ev.get("blob"):
+            # Long tool inputs (commands, file bodies) are the agent's own work, so they are always searched.
+            stored = re.findall(r"chars stored, recall\(id='([0-9a-f]+)'\)", json.dumps(ev.get("input", "")))
+            if search_outputs and ev.get("blob"):
+                stored.append(ev["blob"])
+            for bid in stored:
+                if found:
+                    break
                 try:
-                    found = needle in self.store.blob_get(ev["blob"]).lower()
+                    found = needle in self.store.blob_get(bid).lower()
                 except RelayError:
-                    found = False
+                    pass
             if found:
                 text = ev.get("text", "")
                 at = text.lower().find(needle)
@@ -710,12 +780,7 @@ class Relay:
                     hits.append(f"[{s}:{ev['i']}] {ev['kind']}: {snippet}")
                 else:
                     hits.append(render(s, ev, preview=200))
-        if not hits:
-            hint = "" if search_outputs else " Try search_outputs=true to also search stored tool output."
-            return f"No matches for '{query}'.{hint}"
-        cap = max(1, min(count, 100))
-        extra = f"\n({len(hits) - cap} more matches; narrow the query or raise count.)" if len(hits) > cap else ""
-        return "\n".join(hits[:cap]) + extra
+        return hits
 
     def expand(self, blob_id: str, offset: int = 0, max_chars: int = 20000) -> str:
         self.store.ensure(create=False)

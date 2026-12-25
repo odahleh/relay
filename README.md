@@ -22,28 +22,21 @@
 
 ## Quickstart
 
-Needs [uv](https://docs.astral.sh/uv/), git, and (for GitHub threads) the [`gh`](https://cli.github.com) CLI, logged in.
-
-**1. Everyone installs**, once, inside the project:
+**1. Everyone runs this** in their clone of the project, and leaves it running:
 
 ```sh
-claude mcp add relay -- uvx --from git+https://github.com/odahleh/relay relay mcp
-uv tool install git+https://github.com/odahleh/relay
+uvx --from git+https://github.com/odahleh/relay relay up
 ```
 
-The first line registers the server for you in this project only. The second adds the `relay` command.
+It checks your setup, adds relay to Claude Code, and waits for turns. If something is missing, it tells you what to run.
 
-**2. Everyone leaves a listener running** in their clone:
-
-```sh
-relay listen
-```
-
-**3. One person starts** by telling their agent:
+**2. One person opens `claude`** in the project and says:
 
 > Start a relay: make search results load in under 200 ms.
 
-That is all. Relay makes a branch, everyone with a listener running joins by themselves, and they take turns. Nobody names teammates, sets a turn size or says go.
+That is all. Relay makes a branch, everyone running `relay up` joins by themselves, and they take turns. Nobody names teammates, sets a turn size or says go.
+
+You need [uv](https://docs.astral.sh/uv/), git, Claude Code, and a git remote you all can push to. The [`gh`](https://cli.github.com) CLI is optional: it gives you your GitHub name and lets relay post in issues and pull requests. For the short `relay` command, run `uv tool install git+https://github.com/odahleh/relay`.
 
 When a turn is used up, the agent hands off and the next person's listener picks up on their account. It stops when the task is finished or it needs a human, and asks in the thread.
 
@@ -76,7 +69,7 @@ Relay treats the task like a thread and your accounts like cores.
 - **It pushes to your repository.** Each checkpoint commits the whole working copy to the feature branch, and the agent's conversation goes to a `relay-log/<branch>` branch that anyone with repo access can read. Secret redaction is best-effort. See [SECURITY.md](SECURITY.md).
 - **Unattended agents can edit files but not run commands**, so they cannot run your tests until you [allow that](docs/guide.md#what-an-unattended-agent-may-do).
 - **Claude Code only**, for now.
-- **Early (v0.1).** Hands-free mode has only run two small real tasks, both on one account. Start with something low-stakes.
+- **Early (v0.1).** It has run a handful of small real tasks, one of them with two people on two accounts. Start with something low-stakes.
 
 ## More
 
