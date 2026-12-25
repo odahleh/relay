@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 try:  # mcp 2.x
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
 except ImportError:  # mcp 1.x, where the same class is called FastMCP
+    from mcp.server.fastmcp import Context
     from mcp.server.fastmcp import FastMCP as MCPServer
 
 from .core import Relay
@@ -20,7 +22,7 @@ It has five tools: start, pickup, checkpoint, end, recall.
 
 Starting: when the user asks to start a relay, call start with the goal. That is all it \
 needs: do not ask the user about teammates, turn sizes, branches or budgets. Teammates \
-running `relay listen` in the repository join by themselves, turns have a default size, \
+running `relay up` in the repository join by themselves, turns have a default size, \
 and a branch is made if you are on the default one. Pass teammates, quantum_units or \
 thread (an issue / pull request number for updates) only if the user gave them.
 
@@ -44,7 +46,8 @@ searches cached findings and the full log, including other people's earlier atte
 recall with an id reads a stored output in full. After you work something out that took \
 real effort, pass it in the findings of your next checkpoint so no agent pays for it again.
 
-Ending your turn: call end exactly once, then stop working on the task.
+Ending your turn: call end exactly once, then stop working on the task. It checkpoints for you, so do \
+not call checkpoint right before it. If a checkpoint says it handed off, your turn has already ended.
 - outcome "handoff": when a relay tool says QUANTUM REACHED, NEARLY SPENT or OVER BUDGET, \
 or the user wants to pass it on. Notes: what is done, what was tried and failed, next step.
 - outcome "finished": when the goal is fully met. Notes: a summary.
@@ -58,7 +61,25 @@ mcp = MCPServer("relay", instructions=INSTRUCTIONS)
 _repo_path: str | None = None
 
 
-def _run(fn) -> str:
+def _tool(fn):
+    """Register a tool that returns plain text, not text wrapped again in JSON (which costs tokens)."""
+    try:
+        return mcp.tool(structured_output=False)(fn)
+    except TypeError:  # older mcp versions have no such option
+        return mcp.tool()(fn)
+
+
+def _agent_of(client: str) -> str:
+    """Which agent is calling, from the name it gives itself: decides whose session files may be read."""
+    return "claude" if client.startswith("claude-code") else "codex" if client.startswith("codex") else "other"
+
+
+def _run(fn, ctx=None) -> str:
+    if not os.environ.get("RELAY_AGENT"):
+        info = getattr(getattr(ctx, "session", None), "client_params", None)
+        info = getattr(info, "client_info", None) or getattr(info, "clientInfo", None)
+        if info is not None:
+            os.environ["RELAY_AGENT"] = _agent_of(str(getattr(info, "name", "")))
     try:
         return fn(Relay(_repo_path))
     except RelayError as e:
@@ -71,8 +92,9 @@ def _use(repo_path: str | None) -> None:
         _repo_path = repo_path
 
 
-@mcp.tool()
+@_tool
 def start(
+    ctx: Context,
     goal: str,
     teammates: list[str] | None = None,
     quantum_units: int | None = None,
@@ -86,7 +108,7 @@ def start(
     goal: what the task is, in a sentence or two.
     Only the goal is needed. Everything else has a default; pass it only if the user asked for it.
     teammates: GitHub logins, in turn order, to limit the relay to those people. Omit for an open relay:
-      anyone running `relay listen` in this repository joins the rotation by themselves.
+      anyone running `relay up` in this repository joins the rotation by themselves.
     quantum_units: turn size in input-token equivalents. When a turn reaches it, the agent hands off to the
       next person, whose listener picks up automatically. Omit for the default; 0 means people hand off by hand.
     thread: where progress is posted and teammates reply: an existing issue or pull request number ("42"),
@@ -97,26 +119,26 @@ def start(
     repo_path: the repository, if the agent was not started inside it.
     """
     _use(repo_path)
-    return _run(lambda r: r.start(goal, budget_units, thread, teammates, include_prior_session, quantum_units))
+    return _run(lambda r: r.start(goal, budget_units, thread, teammates, include_prior_session, quantum_units), ctx)
 
 
-@mcp.tool()
+@_tool
 def pickup(
-    budget_units: int | None = None, force: bool = False, trail_tokens: int = 15000, repo_path: str | None = None
+    ctx: Context, budget_units: int | None = None, force: bool = False, trail_tokens: int | None = None, repo_path: str | None = None
 ) -> str:
     """Take over the relay on the current branch and load its context.
 
     Returns the goal, handoff notes, every checkpoint, cached findings, new teammate messages and the most
     recent part of the session trail. If you are already driving, it shows the current state instead.
     force: take over even though someone else is marked as driving (only if they are unreachable).
-    trail_tokens: how much of the recent trail to load now; the rest stays searchable with recall.
+    trail_tokens: load more of the recent trail than the default; everything stays searchable with recall.
     """
     _use(repo_path)
-    return _run(lambda r: r.pickup(budget_units, force, trail_tokens))
+    return _run(lambda r: r.pickup(budget_units, force, trail_tokens), ctx)
 
 
-@mcp.tool()
-def checkpoint(summary: str, notes: str = "", findings: list[dict] | None = None, commit_code: bool = True) -> str:
+@_tool
+def checkpoint(ctx: Context, summary: str, notes: str = "", findings: list[dict] | None = None, commit_code: bool = True) -> str:
     """Save progress: commit and push the code, append the session log, post an update, read teammates' replies.
 
     summary: one line on what this step did (it becomes the commit message and the thread update).
@@ -126,11 +148,11 @@ def checkpoint(summary: str, notes: str = "", findings: list[dict] | None = None
       function names>", "files": ["<repository paths it depends on>"]}; it is flagged stale when a file changes.
     commit_code: set false to log without committing the working tree.
     """
-    return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings))
+    return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings), ctx)
 
 
-@mcp.tool()
-def end(outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None) -> str:
+@_tool
+def end(ctx: Context, outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None) -> str:
     """End your turn: checkpoint and give up the driver seat. Stop working on the task afterwards.
 
     outcome: "handoff" passes the task to the next person; "finished" closes the relay because the goal is
@@ -140,17 +162,17 @@ def end(outcome: Literal["handoff", "finished", "needs_human"], notes: str, next
     next_person: handoff only: their GitHub login. Omit in a round robin: the next in the rotation is chosen.
     """
     if outcome == "finished":
-        return _run(lambda r: r.finish(notes))
+        return _run(lambda r: r.finish(notes), ctx)
     if outcome == "needs_human":
-        return _run(lambda r: r.park(notes))
+        return _run(lambda r: r.park(notes), ctx)
     if outcome != "handoff":
         return 'ERROR: outcome must be "handoff", "finished" or "needs_human". Nothing was ended.'
-    return _run(lambda r: r.handoff(notes, next_person))
+    return _run(lambda r: r.handoff(notes, next_person), ctx)
 
 
-@mcp.tool()
+@_tool
 def recall(
-    query: str = "", id: str = "", stretch: int | None = None, start: int = 0, count: int = 40,
+    ctx: Context, query: str = "", id: str = "", stretch: int | None = None, start: int = 0, count: int = 40,
     search_outputs: bool = False, offset: int = 0,
 ) -> str:
     """Look back: cached findings and the full session log, across everyone who has driven.
@@ -161,7 +183,7 @@ def recall(
     stretch and start: page through that stretch's events in order.
     With nothing: list the cached findings and the stretches.
     """
-    return _run(lambda r: r.recall(query, id, stretch, start, count, search_outputs, offset))
+    return _run(lambda r: r.recall(query, id, stretch, start, count, search_outputs, offset), ctx)
 
 
 def main() -> None:

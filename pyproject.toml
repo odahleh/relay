@@ -1,13 +1,13 @@
 [project]
 name = "agent-relay"
 version = "0.1.0"
-description = "One agent, many budgets: pass a single coding-agent task between teammates, each paying for their own stretch."
+description = "Pool your team's coding agents into one task: each works a turn on its own account, then the next continues with the full history."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = ["mcp>=1.2"]
 authors = [{ name = "odahleh" }]
-keywords = ["mcp", "claude-code", "coding-agent", "ai-agents", "collaboration", "git"]
+keywords = ["mcp", "claude-code", "codex", "coding-agent", "ai-agents", "collaboration", "git"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",

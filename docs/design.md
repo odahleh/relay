@@ -32,7 +32,7 @@ At each checkpoint relay reads the new part of the harness transcript and turns 
 - tool output over 1,500 characters becomes a 300-character preview plus a blob id;
 - long strings inside tool inputs (file bodies, patches) become blob ids too.
 
-On pickup the agent gets the goal, handoff notes, all checkpoints, the list of cached findings, unread messages, and the most recent events up to a token allowance (15k by default). The rest is reachable through `recall`. On one real 58k-token session, stubbing cut the inline size by 78%.
+On pickup the agent gets the goal, handoff notes, all checkpoints, the list of cached findings, unread messages, and the most recent events up to a token allowance (1k when there are proper handoff notes, 4k when a turn was cut short). The rest is reachable through `recall`. On one real 58k-token session, stubbing cut the inline size by 78%.
 
 An earlier idea was to store references to commits and regenerate output from git. Blobs are simpler and also cover output that cannot be regenerated (test runs, command output). Git deduplicates identical blobs.
 
@@ -46,7 +46,7 @@ An earlier idea was to store references to commits and regenerate output from gi
 
 ## Hands-free pickup
 
-`relay listen` polls the remote's `relay-log/*` branches. For each relay it asks one question: is this waiting for me?
+`relay up` polls the remote's `relay-log/*` branches. For each relay it asks one question: is this waiting for me?
 
 - The seat is open and I am `next`: yes.
 - The seat is open, someone else is `next`, and they have been silent for `grace × (my distance from them in the rotation)`: yes.

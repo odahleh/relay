@@ -4,25 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
 from . import __version__
-from .gitutil import RelayError
+from .gitutil import RelayError, relay_cmd
 
 
 def _measure(path: str | None) -> str:
     """How much of a transcript is bulky output that relay would store out of line?"""
     from .store import INPUT_STUB_AT, PREVIEW, RESULT_STUB_AT, TEXT_STUB_AT
+    from .codex import home as codex_home
     from .transcript import config_dir, normalize, read_new, usage_since
 
     if path:
         target = Path(path)
     else:
-        files = sorted((config_dir() / "projects").glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime)
+        files = [*(config_dir() / "projects").glob("*/*.jsonl"), *(codex_home() / "sessions").glob("*/*/*/rollout-*.jsonl")]
+        files.sort(key=lambda p: p.stat().st_mtime)
         if not files:
-            return "No Claude Code transcripts found."
+            return "No Claude Code or Codex sessions found."
         target = files[-1]
     lines, _ = read_new(target, 0)
     by_kind: dict[str, int] = {}
@@ -101,6 +104,48 @@ def _hook() -> int:
     return 0
 
 
+def _agent_command(args) -> str:
+    from .core import Relay
+
+    if not os.environ.get("RELAY_AGENT") and not os.environ.get("CLAUDE_CODE_SESSION_ID") and not os.environ.get("CLAUDECODE"):
+        os.environ["RELAY_AGENT"] = "other"  # nothing says whose session this is, so never guess one to log
+    relay = Relay()
+    notes = getattr(args, "notes", "")
+    if notes == "-":
+        notes = sys.stdin.read()
+    if args.cmd == "start":
+        return relay.start(args.goal)
+    if args.cmd == "pickup":
+        return relay.pickup(force=args.force)
+    if args.cmd == "checkpoint":
+        return relay.checkpoint(args.summary, notes)
+    if args.cmd == "recall":
+        return relay.recall(args.query, args.id)
+    end = {"handoff": relay.handoff, "finished": relay.finish, "needs_human": relay.park}[args.outcome]
+    return end(notes)
+
+
+def _find_relay(relay) -> str:
+    """Someone who joined by listener is rarely on the relay's branch: point the command at the relay anyway."""
+    from .listen import remote_states
+    from .store import Store
+
+    states = remote_states(relay.repo)
+    if relay.repo.branch in states:
+        return ""
+    live = {b: s for b, s in states.items() if s.get("status", "active") != "done"}
+    if len(live) == 1:
+        relay.repo.branch = next(iter(live))
+        relay.store = Store(relay.repo)
+        return ""
+    if live:
+        rows = "\n".join(f"  {b}: {s.get('goal', '')[:80]}" for b, s in sorted(live.items()))
+        raise RelayError(f"several relays are running here; switch to the branch of the one you mean:\n{rows}")
+    if not (relay.store.wt / ".git").exists():
+        raise RelayError('no relay is running here. To start one, run: ' + relay_cmd() + ' up "<goal>"')
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="relay", description="One agent, many budgets.")
     parser.add_argument("--version", action="version", version=__version__)
@@ -114,19 +159,44 @@ def main(argv: list[str] | None = None) -> int:
     ps = sub.add_parser("pass", help="out of budget? give your turn to the next person")
     ps.add_argument("reason", nargs="?", default="")
     sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
-    ls = sub.add_parser("listen", help="pick up relays automatically when it is your turn")
-    ls.add_argument("--once", action="store_true", help="check once and exit")
-    ls.add_argument("--interval", type=int, default=30, help="seconds between checks (default 30)")
-    ls.add_argument("--grace", type=int, default=600, help="seconds before stepping in for someone who has not picked up (default 600)")
-    ls.add_argument("--stale", type=int, default=1800, help="seconds without a checkpoint before taking over from a driver who went quiet (default 1800)")
-    ls.add_argument("--cooldown", type=int, default=3600, help="seconds to sit out after hitting a usage limit (default 3600)")
-    ls.add_argument("--on-event", default="", metavar="CMD", help="shell command to run for every event (pickup, exit, park, ...); the event arrives as JSON on stdin and in $RELAY_EVENT, $RELAY_BRANCH, $RELAY_MESSAGE")
-    ls.add_argument("--named-only", action="store_true", help="do not join open relays; only take turns in relays that name you")
-    ls.add_argument("--timeout", type=int, default=7200, help="longest a single unattended run may last, in seconds")
-    ls.add_argument("--permission-mode", default="acceptEdits", help="Claude Code permission mode for unattended runs")
-    ls.add_argument("--claude-args", default="", help="extra arguments passed to `claude`, as one quoted string")
+    up = sub.add_parser("up", help="set this project up and wait for turns: the one command you need")
+    up.add_argument("goal", nargs="?", default="", help="start a relay for this right away (leave it out to wait for other people's)")
+    up.add_argument("--turn", type=int, metavar="UNITS", help="with a goal: the turn size, in input-token equivalents (default 400000)")
+    listener = sub.add_parser("listen", help="pick up relays automatically when it is your turn (no setup checks)")
+    for ls in (up, listener):
+        ls.add_argument("--once", action="store_true", help="check once and exit")
+        ls.add_argument("--interval", type=int, default=30, help="seconds between checks (default 30)")
+        ls.add_argument("--grace", type=int, default=600, help="seconds before stepping in for someone who has not picked up (default 600)")
+        ls.add_argument("--stale", type=int, default=1800, help="seconds without a checkpoint before taking over from a driver who went quiet (default 1800)")
+        ls.add_argument("--cooldown", type=int, default=3600, help="seconds to sit out after hitting a usage limit (default 3600)")
+        ls.add_argument("--on-event", default="", metavar="CMD", help="shell command to run for every event (pickup, exit, park, ...); the event arrives as JSON on stdin and in $RELAY_EVENT, $RELAY_BRANCH, $RELAY_MESSAGE")
+        ls.add_argument("--full", action="store_true", help="give unattended agents all your tools, skills and MCP servers, not only the coding ones (costs more tokens)")
+        ls.add_argument("--named-only", action="store_true", help="do not join open relays; only take turns in relays that name you")
+        ls.add_argument("--timeout", type=int, default=7200, help="longest a single unattended run may last, in seconds")
+        ls.add_argument("--permission-mode", default="acceptEdits", help="Claude Code only: permission mode for unattended runs")
+        ls.add_argument("--agent", metavar="AGENT", help="which agent takes your turns: claude, codex, or the command of any other, such as 'my-agent run' (default: Claude Code if you are signed in to it, else Codex)")
+        ls.add_argument("--allow", action="append", default=[], metavar="CMD", help="Claude Code only: a shell command unattended agents may run, such as 'npm test' (repeatable)")
+        ls.add_argument("--agent-args", "--claude-args", default="", help="extra arguments passed to the agent, as one quoted string")
+    # For agents without MCP: the same tools as shell commands.
+    begin = sub.add_parser("start", help="(for agents) start a relay and drive it. People: use `relay up \"<goal>\"`")
+    begin.add_argument("goal")
+    pick = sub.add_parser("pickup", help="(for agents) take the turn and load the context")
+    pick.add_argument("--force", action="store_true")
+    cp = sub.add_parser("checkpoint", help="(for agents) save progress")
+    cp.add_argument("summary")
+    cp.add_argument("--notes", default="", help="what the next agent should know; - reads standard input")
+    fin = sub.add_parser("end", help="(for agents) end the turn")
+    fin.add_argument("outcome", choices=["handoff", "finished", "needs_human"])
+    fin.add_argument("--notes", required=True, help="state of the task, summary, or question; - reads standard input")
+    rec = sub.add_parser("recall", help="(for agents) search the log and cached findings")
+    rec.add_argument("query", nargs="?", default="")
+    rec.add_argument("--id", default="", help="read one stored output in full")
     args = parser.parse_args(argv)
 
+    if args.cmd is None and sys.stdin.isatty():  # a person typed `relay`; agents start the server with no terminal
+        parser.print_help()
+        print(f"\nNew here? Run this inside your project: {relay_cmd()} up")
+        return 0
     if args.cmd in (None, "mcp"):
         from .server import main as serve
 
@@ -134,17 +204,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "hook":
         return _hook()
-    if args.cmd == "listen":
+    if args.cmd in ("listen", "up"):
         import shlex
 
-        from .listen import Options, listen
+        from .listen import Options, kick_off, listen
 
+        if args.agent and args.agent.startswith(("./", "../")):  # it runs in another folder than this one
+            args.agent = os.path.abspath(args.agent.split()[0]) + args.agent[len(args.agent.split()[0]):]
         opts = Options(
-            args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.claude_args),
-            stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only,
+            args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.agent_args),
+            stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only, full=args.full, agent=args.agent or "claude", allow=args.allow,
         )
         try:
-            return listen(opts, once=args.once)
+            if args.cmd == "up":
+                from .up import setup
+
+                opts.agent = setup(agent=args.agent, starting=bool(args.goal))
+                if not opts.agent:
+                    return 1
+                if args.goal:
+                    print(f"\nStarted a relay on `{kick_off(args.goal, args.turn)}`. Teammates join by running this in their clone:\n\n  {relay_cmd()} up\n")
+            return listen(opts, once=args.once, started=args.cmd == "up" and bool(args.goal))
         except RelayError as e:
             print(f"relay: {e}", file=sys.stderr)
             return 1
@@ -154,7 +234,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         from .core import Relay
 
+        if args.cmd in ("start", "pickup", "checkpoint", "end", "recall"):
+            print(_agent_command(args))
+            return 0
         relay = Relay(resolve=False)  # a person's command is never the driving agent's session
+        if args.cmd in ("status", "say"):
+            note = _find_relay(relay)
+            if note:
+                print(note)
         if args.cmd == "pass":
             print(relay.pass_turn(args.reason))
         else:

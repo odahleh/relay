@@ -11,6 +11,7 @@ plus whatever your own Claude Code settings already allow).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -23,18 +24,22 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import codex
 from .core import Relay
-from .gitutil import RelayError, git, now_iso, parse_ts
-from .store import Repo, Store, safe_name
+from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, stop_group
+from .store import NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
 PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
     "Call the relay pickup tool, read what it returns, and continue the task. Checkpoint after each "
-    "meaningful step. Always finish by calling the relay end tool exactly once, then stop: "
+    "meaningful step, with notes the next agent could continue from: when your turn is used up, the checkpoint "
+    "hands off by itself and says so. Then stop. Otherwise finish by calling the relay end tool exactly once, "
+    "without a checkpoint right before it (it makes one): "
     "outcome='handoff' with notes for the next agent when a relay tool says QUANTUM REACHED or "
     "OVER BUDGET; outcome='finished' with a summary if the goal is fully met; outcome='needs_human' "
-    "with the question if you cannot proceed without a human decision."
+    "with the question if you cannot proceed without a human decision. Nobody reads your last message, so "
+    "once your turn has ended reply only: done"
 )
 TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
     "Call the relay pickup tool,",
@@ -43,12 +48,18 @@ TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
 )
 UNTRUSTED = "this workspace has not been trusted"
 # What an agent prints when the account has no usage left. Only checked on a failed run.
-LIMIT_RE = re.compile(r"usage limit|rate limit|hit your limit|limit reached|rate_limit_error|out of extra usage", re.I)
+LIMIT_RE = re.compile(
+    r"usage limit|rate limit|hit your (?:[\w'-]+ ){0,3}limit|limit reached|rate_limit_error|usage_limit_reached|(?:out of|purchase more) credits|out of (?:extra usage|usage credits)|credit balance (?:is )?too low",
+    re.I,
+)
+# What it prints when nobody is signed in on this machine. Also only checked on a failed run.
+AUTH_RE = re.compile(r"failed to authenticate|not logged in|please run /login|invalid api key|authentication_error|oauth (?:session|token) (?:has )?(?:expired|revoked)", re.I)
 RESUME_PROMPT = (
     "You stopped before handing off, and you are still driving this relay with no human watching. "
     "Call the relay pickup tool to see where things stand, then continue the task. Finish by calling "
     "the relay end tool exactly once (outcome handoff, finished or needs_human)."
 )
+CORE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
 LOG_REF = "refs/remotes/origin/relay-log/"
 LOCAL_REF = "refs/heads/relay-log/"
 
@@ -59,19 +70,65 @@ class Options:
     grace: int = 600  # seconds to wait for the assigned person before the next in line steps in
     timeout: int = 7200  # longest a single unattended run may last
     permission_mode: str = "acceptEdits"
-    claude_args: list[str] = field(default_factory=list)
+    agent_args: list[str] = field(default_factory=list)
+    agent: str = "claude"  # "codex", or the command line of any other agent
+    allow: list[str] = field(default_factory=list)  # shell commands an unattended Claude Code may run
     max_stalls: int = 2
     stale: int = 1800  # seconds without a checkpoint before a driver counts as gone
     cooldown: int = 3600  # seconds to sit out after hitting a usage limit
+    auth_cooldown: int = 900  # seconds to sit out when the agent cannot start on this machine
     on_event: str = ""  # shell command run for every event, with the event as JSON on stdin
+    full: bool = False  # give unattended agents everything: subagents, web, skills, other MCP servers
     named_only: bool = False  # do not join open relays; only take turns in relays that name me
 
 
-def remote_states(repo: Repo) -> dict[str, dict]:
-    """state.json of every relay in this repository, by feature branch."""
-    prefix = LOCAL_REF
+# What people call it, how to sign in, where to get it.
+AGENTS = {
+    "claude": ("Claude Code", "claude auth login", "https://claude.com/claude-code"),
+    "codex": ("Codex", "codex login", "https://developers.openai.com/codex"),
+}
+
+
+def about(agent: str) -> tuple[str, str, str]:
+    name = (shlex.split(agent) or ["the agent"])[0]
+    return AGENTS.get(agent) or (f"`{name}`", f"{name}", "its website")
+
+
+def custom_command(agent: str, prompt: str) -> list[str]:
+    """Any other agent: its command with the prompt put in place of {prompt}, or added at the end."""
+    relay = shlex.quote(str(Path(sys.executable).parent / "relay"))
+    prompt += (
+        f"\n\nIf you have no relay tools, they are also shell commands:\n{relay} pickup [--force]\n"
+        f'{relay} checkpoint "what this step did" --notes "..."\n'
+        f'{relay} end handoff|finished|needs_human --notes "..."\n{relay} recall "words to search for"\n'
+        "Use --notes - to read long notes from standard input."
+    )
+    words = shlex.split(agent)
+    if any("{prompt}" in w for w in words):
+        return [w.replace("{prompt}", prompt) for w in words]
+    return [*words, prompt]
+
+
+def cannot_start(code: int, output: str, agent: str = "claude") -> str:
+    """Why the agent could not run on this machine at all, or "" if that is not what went wrong."""
+    name = about(agent)[0]
+    if code == 127:
+        return f"{name} is not installed here"
+    return f"{name} is not logged in here" if AUTH_RE.search(output) else ""
+
+
+def last_line(output: str) -> str:
+    lines = [x.strip() for x in output.splitlines() if x.strip() and not x.startswith("===")]
+    return lines[-1][:200] if lines else ""
+
+
+def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
+    """state.json of every relay in this repository, by feature branch. on_fetch hears the fetch error, or ""."""
+    prefix, me = LOCAL_REF, repo.me()
     if repo.has_remote:
-        git(repo.top, "fetch", "-q", "--prune", "origin", "+refs/heads/relay-log/*:refs/remotes/origin/relay-log/*", check=False)
+        p = git(repo.top, "fetch", "-q", "--prune", "origin", "+refs/heads/relay-log/*:refs/remotes/origin/relay-log/*", check=False)
+        if on_fetch:
+            on_fetch(last_line(p.stderr) or "git fetch failed" if p.returncode else "")
         prefix = LOG_REF
     refs = git(repo.top, "for-each-ref", "--format=%(refname)", prefix, check=False).stdout.split()
     states = {}
@@ -80,9 +137,17 @@ def remote_states(repo: Repo) -> dict[str, dict]:
         if p.returncode != 0:
             continue
         try:
-            states[ref[len(prefix):]] = json.loads(p.stdout)
-        except ValueError:
+            state = own_case(checked(json.loads(p.stdout)), me)
+        except ValueError as e:
+            if on_bad:
+                on_bad(ref[len(prefix):], str(e))
             continue
+        if state.get("open"):  # people who joined count at once, even if the driver vanished before writing them down
+            names = git(repo.top, "ls-tree", "--name-only", ref, "joins/", check=False).stdout.split("\n")
+            for who in (n[len("joins/"):-len(".json")] for n in names if n.endswith(".json")):
+                if NAME.fullmatch(who) and who not in state.setdefault("rotation", []):
+                    state["rotation"].append(who)
+        states[ref[len(prefix):]] = state
     return states
 
 
@@ -155,35 +220,97 @@ def dedicated(wd: Path) -> bool:
     return (home / "work").resolve() in wd.resolve().parents
 
 
-def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str) -> int:
+def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str, expect: str = "", pid_path: Path | None = None) -> int:
     # Do not leak this process's own agent session into the child.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") or k == "CLAUDE_CONFIG_DIR"}
-    env.update(RELAY_SESSION_ID=session_id, RELAY_REPO=str(wd), RELAY_USER=me, RELAY_UNATTENDED="1")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k == "CLAUDE_CONFIG_DIR"}
+    ours = {
+        "RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me,
+        "RELAY_UNATTENDED": "1", "RELAY_EXPECT": expect, "RELAY_AGENT": opts.agent if opts.agent in AGENTS else "other",
+    }
+    env.update(ours)
     custom = os.environ.get("RELAY_AGENT_CMD")
     if custom:
         cmd = shlex.split(custom)
         env["RELAY_PROMPT"] = prompt
     else:
-        server = {
-            "command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"],
-            "env": {"RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me, "RELAY_UNATTENDED": "1"},
-        }
+        server = {"command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"], "env": ours}
+    if not custom and opts.agent == "codex":
+        rollout = codex.find_rollout(wd, within=7 * 86400) if resume else None
+        cmd = codex.command(wd, prompt, server, codex.thread_id(rollout) if rollout else "", opts.full, opts.agent_args)
+    elif not custom and opts.agent not in AGENTS:
+        cmd = custom_command(opts.agent, prompt)
+    elif not custom:
+        server["alwaysLoad"] = True  # or the agent spends its first call looking the relay tools up
         cmd = ["claude", "-p", prompt, "--mcp-config", json.dumps({"mcpServers": {"relay": server}})]
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
-        cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay"]
-        cmd += opts.claude_args
+        cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay", *(f"Bash({c}:*)" for c in opts.allow)]
+        if not opts.full:
+            # Every tool description is paid for on a cold pickup, and again (cached) on every call after it.
+            cmd += ["--strict-mcp-config", "--tools", CORE_TOOLS]
+        cmd += opts.agent_args
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a") as log:
         log.write(f"\n=== {now_iso()} {'resume' if resume else 'pickup'} in {wd}\n")
         log.flush()
         try:
-            return subprocess.run(cmd, cwd=str(wd), env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=opts.timeout).returncode
+            child = subprocess.Popen(cmd, cwd=str(wd), env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+            try:
+                if pid_path:
+                    note_process(pid_path, child.pid)
+                return child.wait(timeout=opts.timeout)
+            except BaseException:  # too long, or the listener is being stopped: do not leave it running
+                stop_group(child.pid)
+                child.kill()
+                child.wait()
+                raise
+            finally:
+                if pid_path:
+                    pid_path.unlink(missing_ok=True)
         except subprocess.TimeoutExpired:
             log.write(f"\n=== stopped after {opts.timeout}s\n")
             return 124
         except FileNotFoundError:
             log.write(f"\n=== `{cmd[0]}` not found\n")
             return 127
+
+
+def kick_off(goal: str, turn: int | None = None) -> str:
+    """Start a relay from the terminal, and leave the first turn to this person's listener."""
+    repo = Repo()
+    if repo.dirty():
+        raise RelayError("you have uncommitted changes, and a relay would commit them. Commit or stash them first.")
+    before, head, made, said = repo.branch, repo.head(), "", ""
+    try:
+        said = Relay(resolve=False).start(goal, quantum_units=turn)
+        relay = Relay(resolve=False)
+        made = relay.repo.branch
+        said += "\n" + relay.handoff("Nothing has been done yet: this is the first turn.", relay.me, summary="Started")
+        state = remote_states(repo).get(made, {})
+        there = git(repo.top, "ls-remote", "--heads", "origin", f"refs/heads/{made}", check=False).stdout.strip()
+        if not there or state.get("driver") or state.get("next") != relay.me:
+            why = [x for x in said.splitlines() if x.startswith(("Warning:", "- "))]
+            raise RelayError("the relay could not be started, because it did not reach `origin`.\n" + "\n".join(why[-3:]))
+    except RelayError:
+        made = made or Repo().branch
+        if before and made != before:
+            git(repo.top, "switch", "-q", before, check=False)
+            _discard(repo, made, head)
+        raise
+    if before and before != made:
+        git(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
+    return made
+
+
+def _discard(repo: Repo, branch: str, head: str) -> None:
+    """Take back a relay that failed to start moments ago: only its log, and its branch if nothing is on it."""
+    other = copy.copy(repo)
+    other.branch = branch
+    git(repo.top, "worktree", "remove", "--force", Store(other).wt, check=False)
+    git(repo.top, "branch", "-D", f"relay-log/{branch}", check=False)
+    git(repo.top, "push", "-q", "origin", "--delete", f"relay-log/{branch}", check=False)
+    if git(repo.top, "rev-parse", f"refs/heads/{branch}", check=False).stdout.strip() == head:
+        git(repo.top, "branch", "-D", branch, check=False)
+        git(repo.top, "push", "-q", "origin", "--delete", branch, check=False)
 
 
 def emitter(repo: Repo, opts: Options, say):
@@ -205,6 +332,14 @@ def emitter(repo: Repo, opts: Options, say):
 
 
 _last_post_errors: dict[str, str] = {}
+_last_fetch_errors: dict[str, str] = {}
+_told_bad: set[tuple[str, str]] = set()
+
+
+def _withdrawn(repo: Repo, branch: str) -> bool:
+    other = copy.copy(repo)
+    other.branch = branch
+    return Store(other).withdrawn()
 
 
 def send_pending(repo: Repo, emit) -> None:
@@ -214,6 +349,8 @@ def send_pending(repo: Repo, emit) -> None:
     synced = set()
     for ref in git(repo.top, "for-each-ref", "--format=%(refname)", LOCAL_REF, check=False).stdout.split():
         branch = ref[len(LOCAL_REF):]
+        if _withdrawn(repo, branch):
+            continue
         remote = git(repo.top, "rev-parse", "-q", "--verify", LOG_REF + branch, check=False).stdout.strip()
         if remote != git(repo.top, "rev-parse", ref).stdout.strip():
             if git(repo.top, "merge-base", "--is-ancestor", remote or ref, ref, check=False).returncode == 0:
@@ -249,7 +386,12 @@ def join(repo: Repo, branch: str, me: str) -> bool:
         blob = g("hash-object", "-w", "--stdin", input=json.dumps({"login": me, "ts": now_iso()}) + "\n")
         g("update-index", "--add", "--cacheinfo", f"100644,{blob},joins/{me}.json")
         commit = g("-c", "commit.gpgsign=false", "commit-tree", g("write-tree"), "-p", ref, "-m", f"relay: {me} joins")
-        g("push", "-q", "origin", f"{commit}:refs/heads/relay-log/{branch}")  # refused if the log moved; the next poll retries
+        try:
+            g("push", "-q", "origin", f"{commit}:refs/heads/relay-log/{branch}")
+        except RelayError as e:
+            if re.search(r"cannot lock ref|fetch first|non-fast-forward", str(e)):
+                return False  # someone else changed the log at the same moment; the next poll tries again
+            raise
     finally:
         index.unlink(missing_ok=True)
     return True
@@ -261,147 +403,215 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
     started = 0
     emit = emitter(repo, opts, say)
     send_pending(repo, emit)
-    for branch, state in sorted(remote_states(repo).items()):
-        status = state.get("status", "active")
-        if status == "done":
-            continue
-        loc = repo.local()
-        info = loc.setdefault("listen", {}).setdefault(branch, {})
-        mine = state.get("driver") == me
+
+    def on_fetch(error: str) -> None:
+        before = _last_fetch_errors.get(str(repo.top), "")
+        _last_fetch_errors[str(repo.top)] = error
+        if error and not before:
+            emit("offline", "", f"cannot reach the remote, so turns will not be noticed until it is back: {error}")
+        elif before and not error:
+            emit("online", "", "the remote is reachable again")
+
+    def on_bad(branch: str, why: str) -> None:
+        if (str(repo.top), branch) not in _told_bad:
+            _told_bad.add((str(repo.top), branch))
+            emit("error", branch, f"ignoring this relay: {why[:200]}")
+
+    for branch, state in sorted(remote_states(repo, on_fetch, on_bad).items()):
         try:
-            reason, resume = None, False
-            if (
-                state.get("open") and not opts.named_only and status == "active" and repo.has_remote
-                and state.get("driver") and me not in (state.get("rotation") or [])
-            ):
-                if join(repo, branch, me):
-                    emit("joined", branch, f"joined this open relay as @{me}; a turn comes when the current one ends")
-            if status == "parked":
-                if state.get("next") == me and Relay(str(workdir(repo, branch)), resolve=False).has_unread():
-                    reason = "a teammate answered the parked question"
-            elif mine:
-                # Only continue a turn this listener started; never interfere with an interactive session.
-                if info.get("session") and info.get("stretch") == state.get("stretch"):
-                    reason, resume = "continuing your unattended turn", True
-            else:
-                reason = my_turn(state, me, time.time(), opts.grace, opts.stale)
-            if not reason:
-                continue
-            # Taking a seat that is not mine by right (a quiet driver, or someone who never picked up) is forced.
-            takeover = not mine and status != "parked" and state.get("next") != me
-            wd = workdir(repo, branch)
-            # Uncommitted changes are expected when continuing my own unattended turn.
-            if not resume and git(wd, "status", "--porcelain").stdout.strip():
-                if not dedicated(wd):
-                    emit("skipped", branch, f"{reason}, but {wd} has uncommitted changes; leaving it alone")
-                    continue
-                # Leftovers from a turn of mine that was interrupted and taken over. Keep them, out of the way.
-                git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
-                emit("stashed", branch, f"stashed leftovers from an interrupted turn in {wd}")
-            # The same situation as the last time I acted means the agent made no progress.
-            key = f"{state.get('stretch')}:{len(state.get('checkpoints', []))}:{status}:{state.get('driver')}"
-            info["tries"] = info.get("tries", 0) + 1 if info.get("key") == key else 1
-            info["key"] = key
-            if info["tries"] > opts.max_stalls:
-                if not info.get("gave_up"):
-                    emit("stalled", branch, f"the agent ran {opts.max_stalls} times without progress; stopping and asking for a human")
-                    if status != "parked":
-                        relay = Relay(str(wd), resolve=False)
-                        if not mine:
-                            relay.pickup(force=takeover)
-                        relay.park(
-                            "The unattended agent ran repeatedly without making progress, so it was stopped. "
-                            "A human should take a look. Reply here to let the relay continue."
-                        )
-                    loc = repo.local()
-                    loc.setdefault("listen", {})[branch] = {**info, "gave_up": True}
-                    repo.save_local(loc)
-                continue
-            info.pop("gave_up", None)
-        except RelayError as e:
-            emit("error", branch, f"skipped: {e}")
-            continue
-        if not resume:
-            info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
-        repo.save_local(loc)
-        log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
-        emit("started", branch, f"{reason}: starting an agent as @{me} in {wd} (log: {log_path})", reason=reason, log=str(log_path))
-        prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
-        log_from = log_path.stat().st_size if log_path.exists() else 0
-        code = launch(wd, prompt, info["session"], resume, opts, log_path, me)
-        started += 1
-        after = remote_states(repo).get(branch, {})
-        holding = after.get("driver") == me or (not after.get("driver") and after.get("next") == me)
-        with log_path.open(errors="replace") as f:
-            f.seek(log_from)
-            output = f.read()
-        if UNTRUSTED in output and not info.get("warned_trust"):
-            emit(
-                "warning", branch,
-                "note: Claude Code ignored this project's allowed commands because you have not "
-                f"trusted the folder. Open Claude Code once in {repo.top} and accept the prompt, or pass "
-                "--claude-args \"--allowedTools '…'\".",
-            )
-            loc.setdefault("listen", {})[branch] = {**info, "warned_trust": True}
-            repo.save_local(loc)
-        if code != 0 and holding and after.get("status", "active") == "active":
-            tail = output[-3000:]
-            if LIMIT_RE.search(tail):
-                try:
-                    out = Relay(str(wd), resolve=False).pass_turn("hit their usage limit", opts.cooldown)
-                    emit("limit", branch, f"@{me} hit a usage limit: {out.splitlines()[0]} Sitting out for {opts.cooldown // 60} min.")
-                    after = remote_states(repo).get(branch, {})
-                except RelayError as e:
-                    emit("error", branch, f"@{me} hit a usage limit, but the turn could not be passed: {e}")
-        send_pending(repo, emit)  # anything the agent could not push or post itself
-        after = remote_states(repo).get(branch, {})
-        if dedicated(wd) and after.get("driver") != me:
-            if git(wd, "status", "--porcelain", check=False).stdout.strip():
-                emit("leftover", branch, f"the agent left uncommitted changes in {wd}. They are NOT on the branch; commit and push them by hand if they matter.", path=str(wd))
-            else:
-                # Free the branch so the person can check it out themselves; the next run makes a new one.
-                git(repo.top, "worktree", "remove", wd, check=False)
-        who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
-        status_after = after.get("status", "active")
-        last = (after.get("handoffs") or [{}])[-1]
-        mine_last = last.get("from") == me and last.get("checkpoint", 0) > len(state.get("checkpoints", []))
-        if status_after == "parked" and mine_last:
-            emit("parked", branch, "the agent needs a human. Its question:\n" + (last.get("notes") or ""), question=last.get("notes") or "", exit_code=code)
-        elif status_after == "done":
-            emit("finished", branch, f"agent exited ({code}); the relay is finished", exit_code=code)
-        elif mine_last:
-            emit("handed-off", branch, f"agent exited ({code}); handed off, {who}", exit_code=code, notes=last.get("notes") or "")
-        else:
-            emit("exited", branch, f"agent exited ({code}); relay is {status_after}, {who}", exit_code=code)
+            started += _handle(repo, opts, emit, me, branch, state)
+        except Exception as e:  # one broken relay must not take the listener, or the other relays, down
+            emit("error", branch, f"skipped: {type(e).__name__}: {str(e)[:300]}")
     return started
 
 
+def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) -> int:
+    """Act on one relay if it is waiting for me. Returns 1 if an agent ran."""
+    status = state.get("status", "active")
+    loc = repo.local()
+    if status == "done":
+        seen = loc.get("listen", {}).get(branch)
+        if seen and not seen.get("told_done"):  # only relays this listener took part in
+            last = (state.get("handoffs") or [{}])[-1]
+            emit("finished", branch, f"finished by @{last.get('from')}. The code is on `{branch}`.", notes=last.get("notes") or "")
+            seen["told_done"] = True
+            repo.save_local(loc)
+        return 0
+    info = loc.setdefault("listen", {}).setdefault(branch, {})
+    mine = state.get("driver") == me
+    if info.get("blocked_until", 0) > time.time():
+        return 0  # the agent cannot start here and nobody else can take the turn; try again later
+    try:
+        reason, resume, replies = None, False, ""
+        if (
+            state.get("open") and not opts.named_only and status == "active" and repo.has_remote
+            and state.get("driver") and me not in (state.get("rotation") or [])
+        ):
+            if join(repo, branch, me):
+                emit("joined", branch, f"joined this open relay as @{me}; a turn comes when the current one ends")
+                info["joined"] = True
+                repo.save_local(loc)
+        if status == "parked":
+            replies = Relay(str(workdir(repo, branch)), resolve=False).unread_mark() if state.get("next") == me else ""
+            if replies:
+                reason = "a teammate answered the parked question"
+        elif mine:
+            # Only continue a turn this listener started; never interfere with an interactive session.
+            ours = state["driver_session"] == info.get("session") if "driver_session" in state else info.get("stretch") == state.get("stretch")
+            if info.get("session") and ours:
+                reason, resume = "continuing your unattended turn", True
+        else:
+            reason = my_turn(state, me, time.time(), opts.grace, opts.stale)
+        if not reason:
+            return 0
+        pid_path = repo.relay_dir / "listen" / (safe_name(branch) + ".pid")
+        orphan = noted_process(pid_path)
+        if orphan:  # an earlier listener was killed and left its agent working; a second one would fight it
+            if time.time() - pid_path.stat().st_mtime < opts.timeout:
+                if info.get("told_orphan") != orphan:
+                    emit("waiting", branch, f"an agent from an earlier listener is still working (pid {orphan}); waiting for it to finish")
+                    info["told_orphan"] = orphan
+                    repo.save_local(loc)
+                return 0
+            stop_group(orphan)
+        # Taking a seat that is not mine by right (a quiet driver, or someone who never picked up) is forced.
+        # An open seat is anyone's: a plain pickup, which only the first to arrive gets.
+        takeover = not mine and status != "parked" and state.get("next") != me and bool(state.get("driver") or state.get("next"))
+        wd = workdir(repo, branch)
+        # Uncommitted changes are expected when continuing my own unattended turn.
+        if not resume and git(wd, "status", "--porcelain").stdout.strip():
+            if not dedicated(wd):
+                emit("skipped", branch, f"{reason}, but {wd} has uncommitted changes; leaving it alone")
+                return 0
+            # Leftovers from a turn of mine that was interrupted and taken over. Keep them, out of the way.
+            git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
+            emit("stashed", branch, f"stashed leftovers from an interrupted turn in {wd}")
+        # The same situation as the last time I acted means the agent made no progress.
+        key = f"{state.get('stretch')}:{len(state.get('checkpoints', []))}:{status}:{state.get('driver')}:{replies}"
+        info["tries"] = info.get("tries", 0) + 1 if info.get("key") == key else 1
+        info["key"] = key
+        if info["tries"] > opts.max_stalls:
+            if not info.get("gave_up"):
+                emit("stalled", branch, f"the agent ran {opts.max_stalls} times without progress; stopping and asking for a human")
+                if status != "parked":
+                    relay = Relay(str(wd), resolve=False)
+                    if not mine:
+                        relay.pickup(force=takeover)
+                    relay.park(
+                        "The unattended agent ran repeatedly without making progress, so it was stopped. "
+                        "A human should take a look. Reply here to let the relay continue."
+                    )
+                loc = repo.local()
+                loc.setdefault("listen", {})[branch] = {**info, "gave_up": True}
+                repo.save_local(loc)
+            return 0
+        info.pop("gave_up", None)
+    except RelayError as e:
+        emit("error", branch, f"skipped: {e}")
+        return 0
+    if not resume:
+        info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
+    repo.save_local(loc)
+    log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
+    emit("started", branch, f"{reason}: starting an agent as @{me} in {wd} (log: {log_path})", reason=reason, log=str(log_path))
+    prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
+    log_from = log_path.stat().st_size if log_path.exists() else 0
+    code = launch(wd, prompt, info["session"], resume, opts, log_path, me, f"{state.get('driver') or ''}:{state.get('stretch', 0)}", pid_path)
+    after = remote_states(repo).get(branch, {})
+    holding = after.get("driver") == me or (not after.get("driver") and after.get("next") == me)
+    with log_path.open(errors="replace") as f:
+        f.seek(log_from)
+        output = f.read()
+    if UNTRUSTED in output and not info.get("warned_trust"):
+        emit(
+            "warning", branch,
+            "note: Claude Code ignored this project's allowed commands because you have not "
+            f"trusted the folder. Open Claude Code once in {repo.top} and accept the prompt, or use "
+            "--allow \"npm test\".",
+        )
+        loc.setdefault("listen", {})[branch] = {**info, "warned_trust": True}
+        repo.save_local(loc)
+    if code != 0 and not (after.get("driver") and not holding) and after.get("status", "active") == "active":
+        tail = output[-3000:]
+        broken = cannot_start(code, tail, opts.agent)
+        limited = not broken and bool(LIMIT_RE.search(tail))
+        if broken or limited:
+            # Nothing is wrong with the task, so this is not a stall and must not stop the relay for everyone.
+            if broken:
+                event, problem, pause, retry = "unavailable", broken, opts.auth_cooldown, min(opts.auth_cooldown, 300)
+                reason = f"cannot take a turn right now ({broken})"
+                fix = " To rejoin: " + (f"install it from {about(opts.agent)[2]}." if code == 127 else f"run `{about(opts.agent)[1]}`.")
+            else:
+                event, problem, pause, retry = "limit", f"@{me} hit a usage limit", opts.cooldown, opts.cooldown
+                reason, fix = "hit their usage limit", ""
+            try:
+                out = Relay(str(wd), resolve=False).pass_turn(reason, pause)
+                emit(event, branch, f"{problem}. {out.splitlines()[0]} Sitting out for {pause // 60} min.{fix}")
+            except RelayError as e:
+                emit(event, branch, f"{problem}, and the turn could not be passed on ({e}) Trying again in {retry // 60} min.{fix}")
+            loc = repo.local()
+            info = loc.setdefault("listen", {}).setdefault(branch, {})
+            info.update(tries=0, blocked_until=time.time() + retry)
+            repo.save_local(loc)
+            after = remote_states(repo).get(branch, {})
+    send_pending(repo, emit)  # anything the agent could not push or post itself
+    after = remote_states(repo).get(branch, {})
+    if dedicated(wd) and after.get("driver") != me:
+        if git(wd, "status", "--porcelain", check=False).stdout.strip():
+            emit("leftover", branch, f"the agent left uncommitted changes in {wd}. They are NOT on the branch; commit and push them by hand if they matter.", path=str(wd))
+        else:
+            # Free the branch so the person can check it out themselves; the next run makes a new one.
+            git(repo.top, "worktree", "remove", wd, check=False)
+    who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
+    status_after = after.get("status", "active")
+    last = (after.get("handoffs") or [{}])[-1]
+    mine_last = last.get("from") == me and last.get("checkpoint", 0) > len(state.get("checkpoints", []))
+    if status_after == "parked" and mine_last:
+        emit("parked", branch, "the agent needs a human. Its question:\n" + (last.get("notes") or ""), question=last.get("notes") or "", exit_code=code)
+    elif status_after == "done":
+        emit("finished", branch, f"agent exited ({code}); the relay is finished. The code is on `{branch}`.", exit_code=code)
+        loc = repo.local()
+        loc.setdefault("listen", {}).setdefault(branch, {})["told_done"] = True
+        repo.save_local(loc)
+    elif mine_last:
+        emit("handed-off", branch, f"agent exited ({code}); handed off, {who}", exit_code=code, notes=last.get("notes") or "")
+    else:
+        why = f": {last_line(output)}" if code and last_line(output) else ""
+        emit("exited", branch, f"agent exited ({code}){why}; relay is {status_after}, {who}", exit_code=code)
+    return 1
+
+
 def _say(message: str) -> None:
-    print(message, flush=True)  # visible at once even when piped to a file
+    clear = "\r\033[K" if sys.stdout.isatty() else ""  # over the waiting line
+    print(clear + message, flush=True)  # visible at once even when piped to a file
 
 
-def listen(opts: Options, once: bool = False, say=_say) -> int:
+def _waiting() -> None:
+    """Show that the listener is alive, on one line that keeps being redrawn."""
+    if sys.stdout.isatty():
+        print(f"\r\033[KWaiting for a turn… last checked {time.strftime('%H:%M:%S')}", end="", flush=True)
+
+
+def listen(opts: Options, once: bool = False, say=_say, started: bool = False) -> int:
     repo = Repo()
     lock = repo.relay_dir / "listen.lock"
     repo.relay_dir.mkdir(parents=True, exist_ok=True)
-    if lock.exists():
-        try:
-            os.kill(int(lock.read_text()), 0)
-            say(f"Another `relay listen` is already running here (pid {lock.read_text().strip()}).")
-            return 1
-        except (OSError, ValueError):
-            pass
-    lock.write_text(str(os.getpid()))
+    other = noted_process(lock)
+    if other:
+        say(f"Relay is already waiting for turns here (pid {other})" + (", so it takes the first turn." if started else "."))
+        return 0 if started else 1
+    note_process(lock, os.getpid())
     try:
         if not once:
             say(f"Listening as @{repo.me()} in {repo.top} (every {opts.interval}s). Ctrl-C to stop.")
         while True:
             try:
                 run_once(repo, opts, say)
-            except RelayError as e:
+            except Exception as e:
                 say(f"error: {e}")
             if once:
                 return 0
+            _waiting()
             time.sleep(opts.interval)
     except KeyboardInterrupt:
         return 0

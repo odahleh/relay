@@ -18,12 +18,12 @@ Relay has no server. Everything it stores goes into your own git repository and 
 
 ## What an unattended agent can do
 
-`relay listen` starts a headless agent on your account when it is your turn.
+`relay up` starts a headless agent on your account when it is your turn.
 
-- By default it may edit files and use the relay tools, plus whatever your own Claude Code settings already allow. It cannot run shell commands unless you allow them.
+- By default Claude Code may edit files and use the relay tools, plus whatever your own settings already allow. It cannot run shell commands unless you allow them (`--allow`). Codex runs commands inside its own sandbox: writes only in the project, no network. For any other agent, its permissions are whatever its command gives it.
 - It is steered by messages from relay members in the thread, with nobody watching. Messages from non-members are ignored.
 - It runs with your credentials, in your clone or a worktree under `~/.relay/work/`.
-- Loosening its permissions (`--permission-mode`, `--claude-args`) widens what a teammate's message, or text in the repository, could cause it to do. Decide that deliberately.
+- Loosening its permissions (`--allow`, `--permission-mode`, `--agent-args`) widens what a teammate's message, or text in the repository, could cause it to do. Decide that deliberately.
 
 ## Out of scope
 

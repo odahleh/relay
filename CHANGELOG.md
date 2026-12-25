@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- Works with Codex (`relay up --agent codex`) and with any agent that has a shell (`relay up --agent "<command>"`), alongside Claude Code in the same relay.
+- `relay up "<goal>"` sets up and starts a relay in one command. `--allow "npm test"` lets unattended Claude Code agents run a command.
+
+From an outside review before the first public release.
+
+- Only the session of the agent that is calling is ever logged. Before, an agent relay did not know could cause another recent session in the same folder to be logged.
+- Everything read from the shared log is checked first, so a bad `state.json` can no longer reach git options, file names or notifications, post to another repository, or stop other relays.
+- `relay up "<goal>"` reports a relay that could not reach `origin`, and takes it back. `relay up` checks that you can commit and push.
+- Secrets are also redacted inside commands, written files and numbered file reads.
+- Unattended agents no longer hand off with most of their turn left.
+- Stopping an agent stops everything it started, and one login on two machines runs one agent per turn.
+- A relay with the same words as a teammate's gets its own branch, and default branches with other names than `main` are recognised.
+
+From a simulated team run with live agents.
+
+- `relay up`: one command that checks git, the remote, your name and Claude Code, adds the MCP server, and listens.
+- A teammate whose Claude Code is logged out or missing is skipped instead of stopping the relay for everyone.
+- More usage-limit messages are recognised, such as "You've hit your session limit".
+- `relay status` and `relay say` work from any branch, and someone who has just joined can steer at once.
+- `recall` also searches long commands and file bodies, and finds words in any order.
+- Redaction covers quoted secrets such as `"password": "…"` and `apiKey = "…"`; home folder paths are shortened to `~`.
+- The listener says when a relay finished, when the remote is unreachable, and why an agent failed.
+- `relay` typed in a terminal shows help instead of silently starting the server.
+- Handoffs cost much less: unattended agents start with only the coding tools (`--full` gives them everything), hand off in one call instead of two, and pickups are capped. Before, a pickup on a long relay could be too large for Claude Code to show.
+- Only the first agent to arrive gets an open turn. Before, agents could take it from each other and lose work.
+- A listener that was killed no longer leaves two agents editing at once: the next one waits for the first agent.
+- The listener never starts an agent on top of a turn a person picked up themselves.
+- A log you delete from the remote stays deleted.
+- Work and log entries left behind by a takeover are kept on local `relay-rescue/` branches.
+- A new reply always wakes a parked relay, and one broken relay no longer stops the listener.
+- Several relays in one clone no longer duplicate log entries.
+- Handing off to someone new adds them to the rotation; names ignore case, as on GitHub.
+
 From the first run with two people on two accounts.
 
 - The log works in a sparse checkout, and no longer carries a copy of the repository (#2).

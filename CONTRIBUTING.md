@@ -26,8 +26,10 @@ claude mcp add relay -- uv run --project /path/to/relay relay mcp
 | `src/relay_mcp/server.py` | The five MCP tools and the instructions the agent reads |
 | `src/relay_mcp/core.py` | The relay itself: start, pickup, checkpoint, end, recall |
 | `src/relay_mcp/store.py` | The log on its git branch |
-| `src/relay_mcp/listen.py` | `relay listen`: hands-free pickup |
-| `src/relay_mcp/transcript.py` | Reading a harness's session transcript (Claude Code today) |
+| `src/relay_mcp/listen.py` | `relay up` and `relay listen`: hands-free pickup |
+| `src/relay_mcp/up.py` | `relay up`: the setup checks |
+| `src/relay_mcp/codex.py` | Codex: its session files and how to launch it. Copy this to add another agent |
+| `src/relay_mcp/transcript.py` | Reading a harness's session transcript (Claude Code here; Codex through `codex.py`) |
 | `src/relay_mcp/thread.py` | Where updates are posted: GitHub or the local thread |
 
 [docs/design.md](docs/design.md) explains why it is built this way.
@@ -41,7 +43,7 @@ claude mcp add relay -- uv run --project /path/to/relay relay mcp
 
 ## Wanted
 
-- Adapters for other harnesses (Cursor, Codex CLI, others): see `transcript.py`.
+- Adapters for more agents, so their full sessions are logged and metered: see `codex.py`.
 - A Slack thread adapter: see `thread.py`.
 - Reports from two real people on two real accounts.
 

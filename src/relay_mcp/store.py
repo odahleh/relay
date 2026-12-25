@@ -15,10 +15,12 @@ Layout of the log branch::
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from .gitutil import RelayError, git, run
@@ -28,6 +30,76 @@ RESULT_STUB_AT = 1500  # tool output longer than this is moved to a blob
 TEXT_STUB_AT = 8000  # messages are kept inline much longer: they are the reasoning trail
 INPUT_STUB_AT = 800  # long strings inside tool inputs (file bodies, patches)
 PREVIEW = 300
+
+
+class Local(dict):
+    """local.json as it was read, so that saving changes only what this process changed."""
+
+    def __init__(self, data: dict):
+        super().__init__(data)
+        self.base = copy.deepcopy(data)
+
+
+def _merge(base: dict, mine: dict, theirs: dict) -> dict:
+    out = dict(theirs)
+    for k in set(base) | set(mine):
+        if k not in mine:
+            out.pop(k, None)
+        elif k not in base or mine[k] != base[k]:
+            nested = isinstance(mine[k], dict) and isinstance(theirs.get(k), dict)
+            before = base.get(k) if isinstance(base.get(k), dict) else {}
+            out[k] = _merge(before, mine[k], theirs[k]) if nested else mine[k]
+    return out
+
+
+NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]{0,99}")
+SHA = re.compile(r"[0-9a-f]{7,64}")
+
+
+def checked(state) -> dict:
+    """state.json as written by anyone who can push. ValueError unless it is what relay itself would write,
+    because these values end up in git commands, file names and notifications."""
+
+    def need(good: bool, what: str) -> None:
+        if not good:
+            raise ValueError(f"the relay's state.json has a bad {what}")
+
+    name = lambda x: isinstance(x, str) and bool(NAME.fullmatch(x))  # noqa: E731
+    sha = lambda x: not x or (isinstance(x, str) and bool(SHA.fullmatch(x)))  # noqa: E731
+    need(isinstance(state, dict), "format")
+    for k in ("driver", "next"):
+        need(state.get(k) is None or name(state[k]), k)
+    for k in ("members", "rotation"):
+        need(isinstance(state.get(k) or [], list) and all(name(x) for x in state.get(k) or []), k)
+    for k in ("people", "out"):
+        need(isinstance(state.get(k) or {}, dict) and all(name(x) for x in state.get(k) or {}), k)
+    need(all(isinstance(v, dict) for v in (state.get("people") or {}).values()), "people")
+    for k in ("goal", "branch"):
+        need(isinstance(state.get(k, ""), str), k)
+    need(isinstance(state.get("stretch", 0), int) and isinstance(state.get("quantum") or 0, (int, float)), "stretch or quantum")
+    need(sha(state.get("base_sha")), "base_sha")
+    for k in ("checkpoints", "handoffs"):
+        need(isinstance(state.get(k) or [], list) and all(isinstance(x, dict) for x in state.get(k) or []), k)
+    for c in state.get("checkpoints") or []:
+        need(sha(c.get("code_sha")) and name(c.get("driver") or "x"), "checkpoint")
+    for h in state.get("handoffs") or []:
+        need(name(h.get("from") or "x") and name(h.get("to") or "x") and isinstance(h.get("notes") or "", str), "handoff")
+    need(isinstance(state.get("thread") or {}, dict), "thread")
+    return state
+
+
+def own_case(state: dict, me: str) -> dict:
+    """GitHub names ignore case: if the relay knows me as @bob and I am @Bob, use my spelling."""
+    fix = lambda x: me if isinstance(x, str) and x.lower() == me.lower() else x  # noqa: E731
+    for k in ("driver", "next"):
+        state[k] = fix(state.get(k))
+    for k in ("members", "rotation"):
+        if state.get(k):
+            state[k] = list(dict.fromkeys(fix(x) for x in state[k]))
+    for k in ("people", "out"):
+        if state.get(k):
+            state[k] = {fix(x): v for x, v in state[k].items()}
+    return state
 
 
 class Repo:
@@ -61,13 +133,26 @@ class Repo:
     # -- machine-local state (never shared) ---------------------------------
     def local(self) -> dict:
         try:
-            return json.loads(self.local_path.read_text())
+            return Local(json.loads(self.local_path.read_text()))
         except (OSError, ValueError):
-            return {}
+            return Local({})
 
     def save_local(self, data: dict) -> None:
+        """Save my changes on top of whatever other relay processes in this clone saved meanwhile."""
         self.relay_dir.mkdir(parents=True, exist_ok=True)
-        self.local_path.write_text(json.dumps(data, indent=2))
+        with (self.relay_dir / "local.lock").open("w") as lock:
+            try:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            except ImportError:  # Windows
+                pass
+            merged = _merge(getattr(data, "base", {}), data, dict(self.local()))
+            tmp = self.local_path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(merged, indent=2))
+            tmp.replace(self.local_path)
+        if isinstance(data, Local):
+            data.base = copy.deepcopy(dict(data))
 
     # -- thread posts waiting for the log to be pushed (never shared) --------
     def outbox(self) -> list[dict]:
@@ -82,7 +167,7 @@ class Repo:
 
     def me(self) -> str:
         if os.environ.get("RELAY_USER"):
-            return os.environ["RELAY_USER"]
+            return re.sub(r"[^A-Za-z0-9_.\-]+", "-", os.environ["RELAY_USER"]).strip("-") or "someone"
         loc = self.local()
         if loc.get("me"):
             return loc["me"]
@@ -92,7 +177,7 @@ class Repo:
             name = p.stdout.strip()
         if not name:
             name = git(self.top, "config", "user.name", check=False).stdout.strip()
-        name = re.sub(r"[^A-Za-z0-9_.\-]+", "-", name).strip("-") or os.environ.get("USER", "someone")
+        name = re.sub(r"[^A-Za-z0-9_.\-]+", "-", name).strip("-") or re.sub(r"[^A-Za-z0-9_.\-]+", "-", os.environ.get("USER", "")).strip("-") or "someone"
         loc["me"] = name
         self.save_local(loc)
         return name
@@ -102,6 +187,11 @@ class Repo:
         p = git(self.top, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
         if p.returncode == 0:
             return self.branch == p.stdout.strip().split("/", 1)[-1]
+        if self.has_remote:  # origin/HEAD is only there after a clone
+            p = git(self.top, "ls-remote", "--symref", "origin", "HEAD", check=False)
+            m = re.match(r"ref: refs/heads/(\S+)\tHEAD", p.stdout)
+            if p.returncode == 0 and m:
+                return self.branch == m.group(1)
         return self.branch in ("main", "master")
 
     def dirty(self) -> bool:
@@ -110,6 +200,22 @@ class Repo:
     def head(self) -> str:
         p = git(self.top, "rev-parse", "HEAD", check=False)
         return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _shared(text: str) -> str:
+    """Text on its way into the shared log: no secrets, and no home folder (it names the person's account)."""
+    home = str(Path.home())
+    return scrub(text).replace(home, "~") if len(home) > 1 else scrub(text)
+
+
+def _shared_values(value):
+    if isinstance(value, str):
+        return _shared(value)
+    if isinstance(value, dict):
+        return {k: _shared_values(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_shared_values(v) for v in value]
+    return value
 
 
 def _has(tool: str) -> bool:
@@ -131,6 +237,16 @@ class Store:
         self.lb = f"relay-log/{repo.branch}"
         self.wt = repo.relay_dir / "wt" / safe_name(repo.branch)
         self._remote_ref = f"refs/remotes/origin/{self.lb}"
+        self._shared_mark = repo.relay_dir / "shared" / safe_name(repo.branch)
+
+    def withdrawn(self) -> bool:
+        """This log was on the remote and is not any more: somebody deleted it, so it must not be pushed back."""
+        known = git(self.repo.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
+        if known:
+            self._shared_mark.parent.mkdir(parents=True, exist_ok=True)
+            self._shared_mark.touch()
+            return False
+        return self._shared_mark.exists()
 
     # -- worktree -----------------------------------------------------------
     def ensure(self, create: bool = False) -> None:
@@ -189,8 +305,8 @@ class Store:
             return
         ref = f"{self.lb}:{self.lb}"
         p = git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
-        if p.returncode != 0:  # not on the remote yet, or offline
-            if push and self.ahead():
+        if p.returncode != 0:  # not on the remote yet, deleted from it, or offline
+            if push and not self.withdrawn() and self.ahead():
                 git(self.wt, "push", "-q", "origin", ref, check=False)
                 git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
             return
@@ -199,11 +315,17 @@ class Store:
             # Someone else changed the relay at the same moment and got there first. Their version
             # stands; drop mine so this clone is not left stuck on a conflict nobody can see.
             git(self.wt, "rebase", "--abort", check=False)
+            kept = ""
+            mine = git(self.wt, "diff", "--name-only", f"{self._remote_ref}...{self.lb}", "--", "segments", check=False)
+            if mine.stdout.strip():  # part of the conversation is only here
+                name = f"relay-rescue/log-{safe_name(self.repo.branch)}-{int(time.time())}"
+                if git(self.wt, "branch", name, self.lb, check=False).returncode == 0:
+                    kept = f" Your part of the log is kept on the local branch `{name}`."
             git(self.wt, "reset", "-q", "--hard", self._remote_ref, check=False)
             git(self.wt, "clean", "-fdq", check=False)
             raise RelayError(
                 "A teammate changed this relay at the same moment and got there first, so your last relay "
-                "action was NOT saved. Call pickup to see where things stand before doing anything else."
+                f"action was NOT saved.{kept} Call pickup to see where things stand before doing anything else."
             )
         if push and self.ahead():
             git(self.wt, "push", "-q", "origin", ref, check=False)
@@ -230,14 +352,19 @@ class Store:
         if p.returncode != 0:
             return p.stderr.strip()[:300] or "push failed"
         git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        self.withdrawn()  # notes that it is shared now
         return None
 
     # -- state --------------------------------------------------------------
     def load(self) -> dict | None:
         try:
-            return json.loads((self.wt / "state.json").read_text())
-        except (OSError, ValueError):
+            text = (self.wt / "state.json").read_text()
+        except OSError:
             return None
+        try:
+            return checked(json.loads(text))
+        except ValueError as e:
+            raise RelayError(f"This relay's log cannot be used: {str(e)[:200]}.") from e
 
     def save(self, state: dict) -> None:
         (self.wt / "state.json").write_text(json.dumps(state, indent=2) + "\n")
@@ -285,7 +412,8 @@ class Store:
             for ev in events:
                 out = {"i": index, "ts": ev.get("ts", ""), "kind": ev["kind"]}
                 if ev["kind"] == "tool_use":
-                    raw_input = scrub(json.dumps(ev.get("input", {}), ensure_ascii=False))
+                    # Each value by itself first: inside JSON, line breaks are escaped and hide `SECRET=` lines.
+                    raw_input = _shared(json.dumps(_shared_values(ev.get("input", {})), ensure_ascii=False))
                     raw += len(raw_input)
                     out["tool"] = ev.get("tool", "")
                     out["id"] = ev.get("id", "")
@@ -294,7 +422,7 @@ class Store:
                     except ValueError:
                         out["input"] = self._stub_value(raw_input)
                 else:
-                    text = scrub(ev.get("text", ""))
+                    text = _shared(ev.get("text", ""))
                     raw += len(text)
                     limit = RESULT_STUB_AT if ev["kind"] == "tool_result" else TEXT_STUB_AT
                     if ev["kind"] == "tool_result":

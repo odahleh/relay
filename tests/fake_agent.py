@@ -14,6 +14,9 @@ if plan == "noop":
 if plan == "limit":  # the account has nothing left: the agent cannot even start
     print("Claude usage limit reached. Your limit will reset at 3pm.")
     sys.exit(1)
+if plan == "logged-out":
+    print("Failed to authenticate: OAuth session expired and could not be refreshed")
+    sys.exit(1)
 wd = Path(os.environ["RELAY_REPO"])
 print(Relay(str(wd)).pickup(force="force=true" in os.environ.get("RELAY_PROMPT", "")))
 if plan == "limit-midturn":
