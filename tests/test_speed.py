@@ -18,14 +18,16 @@ from test_up import run_setup, tools  # noqa: F401  (a fixture)
 @pytest.fixture
 def calls(monkeypatch):
     seen: list[str] = []
-    real = gitutil.git
 
-    def counted(cwd, *args, **kw):
-        seen.append(" ".join(map(str, args)))
-        return real(cwd, *args, **kw)
+    def counting(real):
+        def counted(cwd, *args, **kw):
+            seen.append(" ".join(map(str, args)))
+            return real(cwd, *args, **kw)
+        return counted
 
-    monkeypatch.setattr(listen, "git", counted)
-    monkeypatch.setattr(store, "git", counted)
+    for module in (listen, store):
+        monkeypatch.setattr(module, "git", counting(gitutil.git))
+        monkeypatch.setattr(module, "git_alone", counting(gitutil.git_alone))
     return seen
 
 

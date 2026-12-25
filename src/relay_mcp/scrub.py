@@ -10,6 +10,7 @@ import re
 
 _PATTERNS = [
     ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?:\\r|\\n|\s)+[A-Za-z0-9+/=]{16,})+")),  # cut off before its end
     ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b")),
     ("api-key", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b")),
@@ -20,15 +21,34 @@ _PATTERNS = [
     ("huggingface-token", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
     ("sendgrid-key", re.compile(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}")),
     ("webhook", re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|https://discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]{20,}")),
+    ("oauth", re.compile(r"\b(?:GOCSPX-|ya29\.|1//0)[A-Za-z0-9_\-]{20,}")),
+    ("digitalocean-token", re.compile(r"\bdo[opr]_v1_[a-f0-9]{40,}")),
+    ("slack-token", re.compile(r"\bxapp-[A-Za-z0-9\-]{16,}")),
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}\b")),
     ("google-key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
     ("bearer", re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{20,}=*")),
+    ("header", re.compile(r"(?i)(\bauthorization\\*[\"']?\s*[:=]\s*\\*[\"']?(?:token|apikey|api-key|key|digest)\s+)[A-Za-z0-9._~+/=\-]{12,}")),
+    ("header", re.compile(r"(?i)(\bx-(?:[a-z]+-)*(?:key|token|secret)\\*[\"']?\s*:\s*\\*[\"']?)(?!\$)[A-Za-z0-9._~+/=\-]{12,}")),
+    ("cookie", re.compile(r"(?i)(\b(?:set-)?cookie:\s*[^\s=;\"']+=)[^\s;\"'\\]{12,}[^\n\"'\\]*")),
+    ("password", re.compile(r"(?i)(\bmachine\s+\S+\s+(?:login\s+\S+\s+)?password\s+)\S+")),
+    ("npm-token", re.compile(r"(\b_auth(?:Token)?\s*=\s*)(?!\$)[A-Za-z0-9+/=_\-]{8,}")),
+    ("password", re.compile(r"(?i)(\s--?(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key)(?:=|\s+)\\*[\"']?)(?=[^\s\"']*[0-9])(?![$<\-])[^\s\"'\\]{8,}")),
     ("basic-auth", re.compile(r"(?i)(authorization\\*[\"']?\s*[:=]\s*\\*[\"']?basic\s+)[A-Za-z0-9+/_\-]{6,}=*")),
     ("basic-auth", re.compile(r"(\bcurl\b[^\n|;]*?\s(?:-u|--user)[ =]?\\*[\"']?[^\s:\"'\\]+:)[^\s\"'\\$]+")),
     ("password", re.compile(r"(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;]*?\s(?:-p|--password=))(?![\s\"'$])[^\s\"'\\]+")),
     ("account-key", re.compile(r"(?i)(\b(?:AccountKey|SharedAccessKey)=)[A-Za-z0-9+/]{20,}=*")),
     ("url-credentials", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]*):[^\s@/]+@")),
+    ("url-credentials", re.compile(r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)(?:\+[a-z0-9]+)?://[^\s:/@]*):[^\s@\"']+@")),
+    ("url-token", re.compile(r"(?i)(\bhttps?://)[A-Za-z0-9_\-]{20,}(?=@)")),
+    (
+        # "token": "…" and the like, when the value looks random rather than like a word
+        "quoted",
+        re.compile(
+            r"""(?i)((?:\b|_)(?:[a-z0-9_\-]*(?:token|secret_?(?:access_?)?key))\\*["']?\s*(?::|=(?!=))\s*\\*["'])(?=[^\s"'\\]*[0-9])(?=[^\s"'\\]*[a-z])[A-Za-z0-9+/=_.\-]{20,}"""
+        ),
+    ),
+    ("assignment", re.compile(r"(?i)((?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|api_?key|secret)=)(?=[^\s\"']*[0-9])(?!\[REDACTED|\$)[^\s'\"\\(),;&]{12,}")),
     (
         # {"password": "…"}, apiKey = '…', client_secret: "…", also inside JSON that was itself escaped
         "quoted",
@@ -40,7 +60,7 @@ _PATTERNS = [
         "assignment",
         re.compile(
             # at the start of a line, also behind a line number or diff mark, as file reads show it
-            r"(?im)^([ \t]*(?:\d+[ \t]*[→\t:|\-][ \t]*|[+\-][ \t]*)?(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)(['\"]?)[^\s'\"]{8,}\2"
+            r"(?im)^([ \t]*(?:\d+[ \t]*[→\t:|\-][ \t]*|[+\-][ \t]*)?(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)(?![A-Za-z_][\w.]*[(\[])(['\"]?)[^\s'\"]{8,}\2"
         ),
     ),
     (

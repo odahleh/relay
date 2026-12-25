@@ -24,6 +24,16 @@ def relay_cmd() -> str:
     return f"uvx --from {SOURCE} relay" if re.search(r"[/\\](?:archive|environments|builds)-v\d", sys.prefix) else "relay"
 
 
+# How relay starts itself in a folder whose files other people wrote. `python -m relay_mcp.cli` would look for
+# `relay_mcp` (and `json`, and everything else) in that folder first, and run what it finds.
+_ENTRY = (
+    "import sys, os; here, own = os.path.realpath('.') + os.sep, os.path.realpath(sys.prefix) + os.sep; "
+    "sys.path[:] = [p for p in sys.path if p and not ((os.path.realpath(p) + os.sep).startswith(here) and not (os.path.realpath(p) + os.sep).startswith(own))]; "
+    "from relay_mcp.cli import main; sys.exit(main())"
+)
+SELF = [sys.executable, "-c", _ENTRY]
+
+
 def plain(text: str) -> str:
     """Text from the shared log, safe to print: without what could move the cursor, set the clipboard or reorder the line."""
     text = re.sub(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b(?:[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?)", "", text)
@@ -39,13 +49,19 @@ def run(args, cwd, check=True, input=None):
     except FileNotFoundError:
         raise RelayError(f"`{args[0]}` is not installed or not on PATH.")
     if check and p.returncode != 0:
-        shown = " ".join(str(a) for a in args[:5])
+        shown = " ".join(str(a) for a in args if not str(a).startswith("core.hooksPath=") and a != "-c")[:80]
         raise RelayError(f"`{shown}` failed: {(p.stderr or p.stdout).strip()[:600]}")
     return p
 
 
 def git(cwd, *args, check=True, input=None):
     return run(["git", *args], cwd, check=check, input=input)
+
+
+def git_alone(cwd, *args, check=True, input=None):
+    """git without the repository's hooks, for what relay does by itself. With a relative core.hooksPath (husky sets
+    one) git takes the hooks from the branch it is checking out, and anyone who can push could have put them there."""
+    return run(["git", "-c", f"core.hooksPath={os.devnull}", *args], cwd, check=check, input=input)
 
 
 _locks: dict[str, list] = {}  # path -> [open file, how many times this process holds it]

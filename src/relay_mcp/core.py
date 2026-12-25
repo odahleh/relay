@@ -171,7 +171,9 @@ class Relay:
         if quantum:
             frac = usage["units"] / quantum
             line = f"Turn: {frac:.0%} of the quantum ({fmt(usage['units'])} of {fmt(quantum)} units)."
-            if frac >= 1 and not self._next_in_rotation(state):
+            limit = os.environ.get("RELAY_MAX_TURN", "")
+            over = limit.isdigit() and 0 < int(limit) <= usage["units"]  # what whoever pays allows, with or without company
+            if frac >= 1 and not over and not self._next_in_rotation(state):
                 line += " The turn is used up, but nobody else has joined this relay yet: keep working. You will be told when someone can take over."
             elif frac >= 1:
                 line += " QUANTUM REACHED: call end(outcome='handoff') now so the next agent takes over."
@@ -193,7 +195,8 @@ class Relay:
     def _quantum(self, state: dict) -> float | None:
         """The turn size, or less if whoever pays for this agent set a lower limit (`relay up --max-turn`)."""
         quantum, cap = state.get("quantum"), os.environ.get("RELAY_MAX_TURN", "")
-        return min(quantum, int(cap)) if quantum and cap.isdigit() and int(cap) else quantum
+        cap = int(cap) if cap.isdigit() else 0
+        return min(quantum or cap, cap) if cap else quantum
 
     def _next_in_rotation(self, state: dict) -> str | None:
         rot = state.get("rotation") or []
@@ -276,7 +279,7 @@ class Relay:
                     room -= sum(map(len, text))
                     if room < 0:
                         break
-                    keep.append([f"  @{m['author']} ({m.get('ts', '')}):", *(f"  | {l}" for l in text)])
+                    keep.append([f"  @{m['author']} ({_short(str(m.get('ts', '')), 40)}):", *(f"  | {l}" for l in text)])
                 if len(keep) < len(old):
                     lines.append(f"  ({len(old) - len(keep)} earlier ones not shown: read them in the thread)")
                 lines += [l for block in reversed(keep) for l in block]
@@ -290,7 +293,7 @@ class Relay:
             msgs = msgs[-30:]
             limit = min(MAX_SAY, MAX_INBOX // len(msgs))
             for m in msgs:
-                lines.append(f"  @{m['author']} ({m.get('ts', '')}):")
+                lines.append(f"  @{m['author']} ({_short(str(m.get('ts', '')), 40)}):")
                 lines += [f"  | {l}" for l in clean(m["body"], limit).splitlines()]
         if ignored:
             lines.append(f"  ({ignored} comment(s) from people who are not relay members were ignored.)")
@@ -434,7 +437,7 @@ class Relay:
                 f"A relay is already running on `{r.branch}`: {_short(old.get('goal', ''), 80)}. "
                 f"`{relay_cmd()} up` takes turns in it. To start another one, switch to a different branch first."
             )
-        if old or r.is_default_branch():
+        if old or r.is_shared_branch():
             # A relay commits checkpoints to its branch, so it never runs on the default one: make a branch for it.
             slug = re.sub(r"[^a-z0-9]+", "-", goal.lower()).strip("-")[:40].strip("-") or "task"
             heads = git(r.top, "ls-remote", "--heads", "origin", check=False).stdout.split() if r.has_remote else []
@@ -730,7 +733,7 @@ class Relay:
                     break
             committed = not r.dirty()
             if not committed:
-                why = (p.stderr or p.stdout).strip()
+                why = _shared((p.stderr or p.stdout).strip())  # a hook that looks for secrets may print the one it found
                 signing = re.search(r"gpg|failed to sign|signing key", why, re.I)
                 problem = f"Code was NOT committed: {'git could not sign the commit' if signing else 'a commit hook rejected it twice'}: {why[:400]}"
                 warnings.append(problem + "\nFix what it reports, then checkpoint again.")
@@ -830,7 +833,7 @@ class Relay:
                 *[f"- {w}" for w in warnings],
                 "Fix that and call end again. If you cannot, call end with outcome='needs_human' and explain.",
             ])
-        if nxt == self.me and state.get("open") and os.environ.get("RELAY_UNATTENDED"):
+        if nxt == self.me and kind != "park" and state.get("open") and os.environ.get("RELAY_UNATTENDED"):
             nxt = None  # leave the seat open: this person's listener takes it, unless someone new gets there first
         if nxt:
             known = [*state["members"], *(state.get("rotation") or [])]
@@ -1019,6 +1022,7 @@ class Relay:
 
     def expand(self, blob_id: str, offset: int = 0, max_chars: int = 20000) -> str:
         self.store.ensure(create=False)
+        self.store.refuse_links()
         text = self.store.blob_get(blob_id)
         part = text[offset : offset + max_chars]
         if offset + max_chars < len(text):
@@ -1048,7 +1052,8 @@ class Relay:
 
     # -- knowledge cache ----------------------------------------------------
     def _hash(self, path: str) -> str:
-        if not (self.repo.top / path).is_file():
+        where = (self.repo.top / path).resolve()  # the path is a teammate's: say nothing about files elsewhere
+        if self.repo.top.resolve() not in where.parents or not where.is_file():
             return "missing"
         return git(self.repo.top, "hash-object", "--", path, check=False).stdout.strip() or "missing"
 
