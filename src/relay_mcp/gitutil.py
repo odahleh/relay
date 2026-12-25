@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import site
 import subprocess
 import sys
 import time
@@ -27,9 +28,13 @@ def relay_cmd() -> str:
 
 # How relay starts itself in a folder whose files other people wrote. `python -m relay_mcp.cli` would look for
 # `relay_mcp` (and `json`, and everything else) in that folder first, and run what it finds. -I makes Python ignore
-# the folder and PYTHONPATH, where an empty entry means "this folder". Relay is then found where this copy of it is.
-_HOME = str(Path(__file__).resolve().parent.parent)
-SELF = [sys.executable, "-I", "-c", f"import sys; sys.path.append({_HOME!r}); from relay_mcp.cli import main; sys.exit(main())"]
+# the folder and PYTHONPATH, where an empty entry means "this folder". It also makes it ignore what was installed with
+# `pip install --user`, so relay names the places it was itself loaded from, right after Python's own library.
+_FROM = [str(Path(__file__).resolve().parent.parent), *([site.getusersitepackages()] if site.ENABLE_USER_SITE else [])]
+SELF = [sys.executable, "-I", "-c", (
+    "import sys; n = next((i for i, p in enumerate(sys.path) if p.endswith(('site-packages', 'dist-packages'))), len(sys.path)); "
+    f"sys.path[n:n] = {_FROM!r}; from relay_mcp.cli import main; sys.exit(main())"
+)]
 
 
 def plain(text: str) -> str:
@@ -76,11 +81,34 @@ def git_log(cwd, *args, check=True, input=None):
 def git_with_hooks(cwd, *args, check=True):
     """git for committing and pushing the person's code, where their own hooks have a say. In an unattended turn, hooks
     that would come out of the branch itself do not: whoever can push to it could have changed them."""
-    if os.environ.get("RELAY_UNATTENDED") and not os.environ.get("RELAY_FULL"):
+    if _nobody_there or (os.environ.get("RELAY_UNATTENDED") and not os.environ.get("RELAY_FULL")):
         path = git_config(cwd, "core.hooksPath")
         if path and not os.path.isabs(os.path.expanduser(path)):
+            if args[0] == "push" and _uses_lfs(cwd):  # git-lfs uploads the large files from a hook
+                git(cwd, "lfs", "push", "origin", "HEAD", check=False)
             return git(cwd, *args, check=check)
-    return run(["git", *args], cwd, check=check)
+    return run(["git", "-c", "core.fsmonitor=false", *args], cwd, check=check)
+
+
+_nobody_there = False
+
+
+@contextmanager
+def unattended(full: bool):
+    """What the listener does by itself follows the same rule about hooks as the agent it starts."""
+    global _nobody_there
+    before, _nobody_there = _nobody_there, not full
+    try:
+        yield
+    finally:
+        _nobody_there = before
+
+
+def _uses_lfs(cwd) -> bool:
+    try:
+        return "filter=lfs" in (Path(cwd) / ".gitattributes").read_text(errors="replace") and bool(git_config(cwd, "filter.lfs.process"))
+    except OSError:
+        return False
 
 
 def git_config(cwd, key: str) -> str:

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 (2026-12-26)
+
+**Security.** A third review of the same code. Each attack is a test.
+
+- When your agent hit a usage limit, `relay up` passed the turn on by itself, and hooks that are part of the project (husky) ran as it did. They now only run with `--full`, there too.
+- A commit you made on the relay's branch between two turns of your agent, and never pushed, went out with its next turn. Relay now waits and tells you.
+- A log with `.gitattributes` in it is refused.
+
+**Fixed**
+
+- An agent that got stuck in its own turn was meant to end in a question to a human, but the relay stayed silent.
+- After `pip install --user`, agents could start without the relay tools.
+- With git-lfs in a project that uses husky, large files are uploaded although the project's hooks are skipped.
+- Placeholders such as `--password PASSWORD` are no longer redacted.
+
 ## 0.3.0 (2026-12-26)
 
 - When a relay needs a human, everyone running `relay up` sees the question and gets a desktop notification, and can type the answer in that same terminal. Before, only the person whose agent asked saw it, and answering took a second terminal.

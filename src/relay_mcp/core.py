@@ -371,7 +371,7 @@ class Relay:
         try:
             self.store.ensure(create=False)
         except RelayError as e:
-            if self.repo.branch and self.repo.has_remote:
+            if self.repo.branch and self.repo.has_remote and "cannot be used" not in str(e):
                 rows = git(self.repo.top, "ls-remote", "--heads", "origin", "relay-log/*", check=False).stdout.split("\n")
                 names = [r.split("refs/heads/relay-log/", 1)[1] for r in rows if "refs/heads/relay-log/" in r]
                 if names:
@@ -920,9 +920,11 @@ class Relay:
             )
         return self._release(state, "finish", summary, None, "Finished: " + _short(clean(summary, MAX_NOTES), 80))
 
-    def park(self, question: str) -> str:
+    def park(self, question: str, by_listener: bool = False) -> str:
+        """by_listener: the agent that has the turn is one my own listener started, and it is not running any more."""
         state = self._load()
-        self._require_driver(state)
+        if not (by_listener and state.get("driver") == self.me):
+            self._require_driver(state)
         return self._release(state, "park", question, self.me, "Parked: waiting on a human")
 
     def pass_turn(self, why: str = "", cooldown: int = 3600, alone: bool = False) -> str:

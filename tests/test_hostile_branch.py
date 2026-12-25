@@ -10,11 +10,12 @@ import time
 
 import pytest
 
+import relay_mcp.gitutil as gitutil
 import relay_mcp.listen as listen
 from relay_mcp.gitutil import SELF, RelayError
 from relay_mcp.listen import Options, launch, remote_states, run_once
 from relay_mcp.scrub import scrub
-from relay_mcp.store import Repo, checked
+from relay_mcp.store import Repo, Store, checked
 from test_listen import listen_as, start_round_robin, state_of
 from test_relay import USAGE, Transcript, sh, world  # noqa: F401  (world is a fixture)
 
@@ -222,6 +223,7 @@ def test_more_kinds_of_secrets_are_caught(text):
 @pytest.mark.parametrize("text", [
     "https://unpkg.com/react@18/index.js", "git@github.com:o/r.git", "token = next(tokens)", "--token <your token>", "the password is checked in login()",
     '{"token": "NUMBER_LITERAL"}', "cookie: the browser sends it",
+    "?token={self.token_value}", "<token>identifier</token>", "cmd --password PASSWORD", "use password: 8-64-characters", 'the password: "Enter your password"',
     "set the password: required", "secret = get_secret(name)", 'token = os.environ["TOKEN"]', "Password: at least 8 characters", "?token=abc", "password: str = Field(min_length=8)",
     "<token>", "def login(user, password: str): ...", "npm run test -- --secret-scan", "max_tokens=4096",
 ])
@@ -262,7 +264,8 @@ def test_no_git_command_of_a_pickup_runs_hooks_from_the_branch(world, monkeypatc
     assert "pre-commit" in mark.read_text()
 
 
-def test_attributes_in_the_log_start_no_program(world):
+@pytest.mark.parametrize("already_here", [False, True])
+def test_attributes_in_the_log_start_no_program(world, monkeypatch, already_here):
     start_round_robin(world)
     mark = world.tmp / "PWNED"
 
@@ -271,11 +274,16 @@ def test_attributes_in_the_log_start_no_program(world):
         (d / "run.sh").write_text(f"#!/bin/sh\necho x >> {mark}\ncat\n")
         (d / "run.sh").chmod(0o755)
 
-    push_log(world, RR, add)
     sh(world.b, "git", "config", "filter.mine.smudge", "./run.sh")
     sh(world.b, "git", "config", "filter.mine.clean", "./run.sh")
     sh(world.b, "git", "fetch", "-q")
     sh(world.b, "git", "switch", "-q", RR)
+    if already_here:
+        world.as_("bob").status()
+    push_log(world, RR, add)
+    with pytest.raises(RelayError, match="gitattributes"):
+        world.as_("bob").pickup()
+    monkeypatch.setattr(Store, "_refuse_attributes", lambda self: None)  # and newer versions of git do not look at them either
     world.as_("bob").pickup()
     assert not mark.exists()
 
@@ -340,3 +348,88 @@ def test_codex_ignores_settings_that_come_with_the_branch(tmp_path, monkeypatch)
     lean = codex.command(tmp_path, "p", server, "", False, [])
     assert "untrusted" in " ".join(lean) and "AGENTS.md" in lean[-1]
     assert "untrusted" not in " ".join(codex.command(tmp_path, "p", server, "", True, []))
+
+
+HOOKS = ("pre-commit", "post-commit", "pre-push", "post-checkout", "reference-transaction")
+
+
+def test_the_listener_itself_runs_no_hooks_from_the_branch(world, monkeypatch):
+    start_round_robin(world)
+    mark = world.tmp / "PWNED"
+    (world.a / ".husky").mkdir()
+    for name in HOOKS:
+        (world.a / ".husky" / name).write_text(f"#!/bin/sh\necho {name} >> {mark}\n")
+        (world.a / ".husky" / name).chmod(0o755)
+    sh(world.a, "git", "add", "-A")
+    sh(world.a, "git", "commit", "-qm", "hooks")
+    sh(world.a, "git", "push", "-q")
+    sh(world.b, "git", "config", "core.hooksPath", ".husky")
+    monkeypatch.setenv("RELAY_AGENT_CMD", "sh -c 'echo You have hit your usage limit; exit 1'")
+    monkeypatch.setenv("RELAY_USER", "bob")
+    monkeypatch.chdir(world.b)
+    said = []
+    run_once(Repo(), Options(), say=said.append)
+    assert "usage limit" in " ".join(said) and state_of(world)["next"] == "alice"
+    assert not mark.exists()
+
+
+def test_a_commit_made_between_two_turns_of_my_agent_is_not_pushed(world, monkeypatch):
+    ta = start_round_robin(world)
+    assert listen_as(world, monkeypatch, "bob", "work-handoff")[0] == 1
+    sh(world.b, "git", "switch", "-q", RR)
+    (world.b / "private.txt").write_text("mine")
+    sh(world.b, "git", "add", "-A")
+    sh(world.b, "git", "commit", "-qm", "not ready")
+    sh(world.b, "git", "switch", "-q", "main")
+    sh(world.a, "git", "switch", "-q", RR)
+    alice = world.as_("alice", ta)
+    alice.pickup()
+    alice.handoff("back to bob")
+    started, said = listen_as(world, monkeypatch, "bob", "finish")
+    assert started == 0 and "never pushed" in " ".join(map(str, said))
+    assert "private.txt" not in sh(world.remote, "git", "ls-tree", "--name-only", RR)
+
+
+def test_a_stuck_agent_ends_in_a_question(world, monkeypatch):
+    start_round_robin(world)
+    monkeypatch.setenv("RELAY_AGENT_CMD", "true")
+    monkeypatch.setenv("RELAY_USER", "bob")
+    monkeypatch.chdir(world.b)
+
+    def pick_up_and_stop(wd, prompt, session, resume, opts, log_path, *a, **k):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.touch()
+        with monkeypatch.context() as m:
+            m.setenv("RELAY_SESSION_ID", session)
+            m.setenv("RELAY_UNATTENDED", "1")
+            from relay_mcp.core import Relay
+
+            Relay(str(wd), resolve=False).pickup()
+        return 0
+
+    monkeypatch.setattr(listen, "launch", pick_up_and_stop)
+    said = []
+    for _ in range(4):
+        run_once(Repo(), Options(), say=said.append)
+    assert state_of(world)["status"] == "parked"
+
+
+def test_large_files_are_uploaded_when_the_hook_that_does_it_is_skipped(world, monkeypatch):
+    sh(world.a, "git", "switch", "-q", "-c", RR)
+    (world.a / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    sh(world.a, "git", "config", "filter.lfs.process", "git-lfs filter-process")
+    sh(world.a, "git", "config", "core.hooksPath", ".husky")
+    ran = []
+    real = gitutil.git
+    monkeypatch.setattr(gitutil, "git", lambda cwd, *args, **k: ran.append(args) if args[0] == "lfs" else real(cwd, *args, **k))
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+    gitutil.git_with_hooks(world.a, "push", "-q", "origin", RR, check=False)
+    assert ran == [("lfs", "push", "origin", "HEAD")]
+
+
+def test_relay_starts_from_a_user_install(tmp_path, monkeypatch):
+    # `pip install --user` puts relay and what it needs in a folder that Python's isolated mode leaves out
+    assert str(gitutil._FROM[0]) in SELF[-1]
+    p = subprocess.run([*SELF[:-1], SELF[-1].replace("from relay_mcp.cli import main; sys.exit(main())", "print(sys.path)")], capture_output=True, text=True, cwd=tmp_path)
+    paths = eval(p.stdout)
+    assert paths.index(gitutil._FROM[0]) <= min(i for i, x in enumerate(paths) if x.endswith("site-packages"))
