@@ -8,6 +8,17 @@
 
 - `--setup "npm ci"` prepares the agent's own folder, which is now kept between turns, and `--max-turn` limits what your agent spends on one turn. Submodules are checked out.
 
+- Dead ends are kept: agents report what they tried and why it failed, and every later agent is shown the whole list, not only the last person's notes. `relay status` shows it too.
+
+From a simulator that ran hundreds of random relays and killed processes halfway.
+
+- A relay command that is killed halfway leaves nothing behind, and only one runs at a time in a clone. Before, that could stop a machine from ever taking a turn again.
+- What an interrupted agent left in your own checkout is stashed, instead of blocking your turns for good.
+- An answered question is not dropped when the account is out of usage at that moment, and someone else continues if the person who asked is gone.
+- When a stand-in's agent fails, it sits out instead of stopping the relay for everyone.
+- An old session of yours can no longer work on a turn that a newer one has.
+- A deleted log really stays deleted, and a new relay can use its branch.
+
 From measuring how fast relay is.
 
 - The next turn starts within seconds: relay looks every 6 seconds while a relay you are in is running, and every 30 otherwise.

@@ -85,6 +85,8 @@ def checked(state) -> dict:
     for h in state.get("handoffs") or []:
         need(name(h.get("from") or "x") and name(h.get("to") or "x") and isinstance(h.get("notes") or "", str), "handoff")
     need(isinstance(state.get("thread") or {}, dict), "thread")
+    dead = state.get("dead_ends") or []
+    need(isinstance(dead, list) and all(isinstance(d, dict) and isinstance(d.get("what"), str) and name(d.get("by")) for d in dead), "dead_ends")
     return state
 
 
@@ -249,6 +251,25 @@ class Store:
             return False
         return self._shared_mark.exists()
 
+    def discard_leftovers(self) -> None:
+        """A relay command that was killed halfway leaves changes nobody committed. They never happened.
+        Only call this while holding the clone's lock: then no other command is halfway."""
+        stale = Path(git(self.wt, "rev-parse", "--path-format=absolute", "--git-path", "index.lock", check=False).stdout.strip() or "/nonexistent")
+        if stale.exists():
+            stale.unlink(missing_ok=True)
+        if not git(self.wt, "status", "--porcelain", check=False).stdout.strip() and git(self.wt, "branch", "--show-current", check=False).stdout.strip():
+            return
+        git(self.wt, "rebase", "--abort", check=False)
+        if git(self.wt, "reset", "-q", "--hard", check=False).returncode != 0:  # killed before the very first commit
+            git(self.wt, "read-tree", "--empty", check=False)
+        git(self.wt, "clean", "-fdq", check=False)
+
+    def retire(self) -> None:
+        """Make room for a new relay on a branch whose log somebody deleted from the remote."""
+        git(self.repo.top, "worktree", "remove", "--force", self.wt, check=False)
+        git(self.repo.top, "branch", "-m", self.lb, f"relay-rescue/log-{safe_name(self.repo.branch)}-{int(time.time())}", check=False)
+        self._shared_mark.unlink(missing_ok=True)
+
     # -- worktree -----------------------------------------------------------
     def ensure(self, create: bool = False) -> None:
         r = self.repo
@@ -308,6 +329,9 @@ class Store:
         p, self._fetched = self._fetched, None
         p = p or git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
         if p.returncode != 0:  # not on the remote yet, deleted from it, or offline
+            if "couldn't find remote ref" in p.stderr:
+                self.withdrawn()  # notes that it had been shared
+                git(self.repo.top, "update-ref", "-d", self._remote_ref, check=False)
             if push and not self.withdrawn() and self.ahead():
                 git(self.wt, "push", "-q", "origin", ref, check=False)
                 git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
@@ -346,6 +370,8 @@ class Store:
                 return "could not commit the log: " + (p.stderr or p.stdout).strip()[:300]
         if not push or not self.repo.has_remote:
             return None
+        if self.withdrawn():
+            return "somebody deleted this relay's log from the remote"
         ref = f"{self.lb}:{self.lb}"
         p = git(self.wt, "push", "-q", "origin", ref, check=False)
         if p.returncode != 0:
