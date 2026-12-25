@@ -201,7 +201,7 @@ def test_open_relay_needs_only_a_goal(world, monkeypatch):
     assert "nobody else has joined this relay yet: keep working" in out and "QUANTUM REACHED" not in out
 
     n, said = listen_as(world, monkeypatch, "bob", "work-handoff")  # bob only runs a listener
-    assert n == 0 and "joined this open relay as @bob" in said[0]
+    assert n == 0 and "joined this open relay as @bob" in said[0] and "The task: Ship it" in said[0]
     assert listen_as(world, monkeypatch, "bob", "work-handoff") == (0, [])  # asks once
     assert listen_as(world, monkeypatch, "bob", "work-handoff", named_only=True) == (0, [])
 
