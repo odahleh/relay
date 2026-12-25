@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import datetime, timezone
 from shutil import which
 
 from .gitutil import RelayError, now_iso, relay_cmd, run
@@ -43,7 +44,8 @@ class LocalThread:
     def _append(self, body: str, author: str, bot: bool) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         ts = now_iso()
-        name = f"{re.sub(r'[^0-9T]', '', ts[:19])}-{author}-{uuid.uuid4().hex[:6]}.json"
+        # Names sort in the order things were said, also within one second: a later message may correct an earlier one.
+        name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S-%f}-{author}-{uuid.uuid4().hex[:6]}.json"
         (self.dir / name).write_text(json.dumps({"author": author, "body": body, "ts": ts, "bot": bot}, ensure_ascii=False) + "\n")
 
     def post(self, body: str, author: str) -> None:

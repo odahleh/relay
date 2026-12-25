@@ -20,6 +20,7 @@ From a simulator that ran hundreds of random relays and killed processes halfway
 - An answered question is not dropped when the account is out of usage at that moment, and someone else continues if the person who asked is gone.
 - When a stand-in's agent fails, it sits out instead of stopping the relay for everyone.
 - An old session of yours can no longer work on a turn that a newer one has.
+- Messages sent within the same second are shown in the order they were sent.
 - Two people joining at the same moment no longer shows one of them a git error.
 - A deleted log really stays deleted, and a new relay can use its branch.
 
