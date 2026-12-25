@@ -16,7 +16,9 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -84,6 +86,7 @@ class Options:
     max_turn: int = 2_000_000  # units after which my agent hands off, whatever turn size the relay was started with
     setup: str = ""  # shell command that prepares a fresh working folder, such as "npm ci"
     named_only: bool = False  # do not join open relays; only take turns in relays that name me
+    notify: bool = False  # show a desktop notification when a relay needs a human or is finished
 
 
 # What people call it, how to sign in, where to get it.
@@ -414,11 +417,27 @@ def what_now(repo: Repo, branch: str) -> str:
     return f"The code is on `{branch}`.{pr}\nLook at it here: git fetch && git switch {branch}"
 
 
+def notify(title: str, text: str) -> None:
+    """A desktop notification, where there is a way to show one. The text is somebody else's: an argument, never code."""
+    text = " ".join(plain(text).split()).replace("<", "‹")[:200]
+    if sys.platform == "darwin":
+        cmd = ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, text]
+    else:
+        cmd = ["notify-send", "--", title, text]
+    if shutil.which(cmd[0]):
+        try:
+            subprocess.run(cmd, timeout=5, capture_output=True, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def emitter(repo: Repo, opts: Options, say):
     """Events go to the terminal, to .git/relay/listen/events.log, and to --on-event if given."""
     def emit(event: str, branch: str, message: str, **extra) -> None:
         message = plain(message)
         say(f"[{branch}] {message}")
+        if opts.notify and event in ("question", "parked", "finished"):
+            notify("relay is finished" if event == "finished" else "relay needs an answer", extra.get("question") or message)
         record = {"ts": now_iso(), "event": event, "branch": branch, "repo": str(repo.top), "message": message, **extra}
         try:
             log = repo.relay_dir / "listen" / "events.log"
@@ -540,6 +559,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     """Act on one relay if it is waiting for me. Returns 1 if an agent ran."""
     status = state.get("status", "active")
     loc = repo.local()
+    _open_questions.pop((str(repo.top), branch), None)
     if status == "done":
         seen = loc.get("listen", {}).get(branch)
         if seen and not seen.get("told_done"):  # only relays this listener took part in
@@ -571,10 +591,9 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         if status == "parked":
             nxt, rot = state.get("next"), state.get("rotation") or []
             if nxt == me or (me in rot and state.get("mode") == "round_robin"):
-                there = Relay(str(repo.top), resolve=False)
-                there.repo.branch = branch
-                there.store = Store(there.repo)
-                replies = there.unread_mark()
+                replies = relay_on(repo, branch).unread_mark()
+                if not replies:
+                    _ask(repo, emit, me, branch, state)
             if replies and nxt != me:  # for whoever asked; the others only step in if they do not come back
                 late = time.time() - parse_ts(replies.partition("@")[2]).timestamp()
                 distance = (rot.index(me) - rot.index(nxt)) % len(rot) if nxt in rot else 1
@@ -742,6 +761,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     if cps[-1].get("problem") and len(cps) > len(state.get("checkpoints") or []):
         emit("warning", branch, cps[-1]["problem"])
     if status_after == "parked" and mine_last:
+        _ask(repo, None, me, branch, after)
         emit("parked", branch, f"the agent needs a human. Its question:\n\n{last.get('notes') or ''}\n\n{how_to_answer(after)}\n", question=last.get("notes") or "", exit_code=code)
     elif status_after == "done":
         emit("finished", branch, f"the relay is finished.\n\n{last.get('notes') or ''}\n\n" + ("" if state.get("parent") else f"It took {shares(after.get('people') or {})}.\n{what_now(repo, branch)}\n"), exit_code=code)
@@ -767,6 +787,74 @@ def _near(repo: Repo, path: Path) -> str:
 def how_to_answer(state: dict) -> str:
     url = (state.get("thread") or {}).get("url")
     return f"Answer in the thread: {url}" if url else f'Answer from another terminal in this project: {relay_cmd()} say "<your answer>"'
+
+
+_open_questions: dict[tuple[str, str], dict] = {}  # what a relay of mine is waiting for a human to answer
+_asked: set[tuple] = set()  # the questions this listener has shown
+
+
+def relay_on(repo: Repo, branch: str) -> Relay:
+    """The relay on another branch than the one checked out here, to read it or write in its thread."""
+    there = Relay(str(repo.top), resolve=False)
+    there.repo.branch = branch
+    there.store = Store(there.repo)
+    return there
+
+
+def _ask(repo: Repo, emit, me: str, branch: str, state: dict) -> None:
+    """Put a parked relay's question to the person at this terminal: anyone on the team may know the answer."""
+    _open_questions[(str(repo.top), branch)] = state
+    last = (state.get("handoffs") or [{}])[-1]
+    key = (str(repo.top), branch, len(state.get("handoffs") or []))
+    if emit and key not in _asked:
+        who = "your" if last.get("from") == me else f"@{last.get('from')}'s"
+        emit("question", branch, f"{who} agent needs a human. Its question:\n\n{last.get('notes') or ''}\n\n{how_to_answer(state)}\n", question=last.get("notes") or "")
+    _asked.add(key)
+
+
+def _at_the_keyboard() -> bool:
+    """Whether somebody can type an answer into this terminal."""
+    try:
+        return sys.platform != "win32" and sys.stdin.isatty() and sys.stdout.isatty() and os.tcgetpgrp(0) == os.getpgrp()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _typed(seconds: float) -> str | None:
+    """What was typed within this time, pasted lines together. None for nothing."""
+    text = b""
+    while select.select([0], [], [], 0.2 if text else seconds)[0]:
+        more = os.read(0, 65536)
+        if not more:  # end of input: there will never be an answer here
+            time.sleep(0 if text else seconds)
+            break
+        text += more
+    return text.decode("utf-8", "replace").strip() or None
+
+
+_prompted: set[tuple] = set()
+
+
+def rest(repo: Repo, seconds: float, say) -> None:
+    """Wait for the next look. If one relay is waiting for an answer, it can be typed here meanwhile."""
+    mine = [(b, s) for (top, b), s in _open_questions.items() if top == str(repo.top) and (s.get("thread") or {}).get("kind") == "local"]
+    if len(mine) != 1 or not _at_the_keyboard():
+        _waiting()
+        time.sleep(seconds)
+        return
+    branch, state = mine[0]
+    key = (branch, len(state.get("handoffs") or []))
+    if key not in _prompted:
+        import termios
+
+        _prompted.add(key)
+        termios.tcflush(0, termios.TCIFLUSH)  # typed before there was a question, so not an answer to it
+        print("\r\033[KType your answer here and press Enter: ", end="", flush=True)
+    answer = _typed(seconds)
+    if answer:
+        said = relay_on(repo, branch).say(answer)
+        say("Sent. An agent carries on with your answer." if said == "Sent." else said)
+        _open_questions.pop((str(repo.top), branch), None)
 
 
 def _say(message: str) -> None:
@@ -813,8 +901,10 @@ def listen(opts: Options, once: bool = False, say=_say, started: bool = False) -
                 say(f"error: {e}")
             if once:
                 return 0
-            _waiting()
-            time.sleep(pause(opts, repo.me(), repo))
+            try:
+                rest(repo, pause(opts, repo.me(), repo), say)
+            except RelayError as e:
+                say(f"error: {e}")
     except KeyboardInterrupt:
         return 0
     finally:

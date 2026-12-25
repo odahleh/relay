@@ -188,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         ls.add_argument("--stale", type=int, default=1800, help="seconds without a checkpoint before taking over from a driver who went quiet (default 1800)")
         ls.add_argument("--cooldown", type=int, default=3600, help="seconds to sit out after hitting a usage limit (default 3600)")
         ls.add_argument("--on-event", default="", metavar="CMD", help="shell command to run for every event (pickup, exit, park, ...); the event arrives as JSON on stdin and in $RELAY_EVENT, $RELAY_BRANCH, $RELAY_MESSAGE")
+        ls.add_argument("--no-notify", action="store_true", help="no desktop notification when a relay needs an answer or is finished")
         ls.add_argument("--full", action="store_true", help="give unattended agents all your tools, skills and MCP servers, not only the coding ones (costs more tokens)")
         ls.add_argument("--named-only", action="store_true", help="do not join open relays; only take turns in relays that name you")
         ls.add_argument("--timeout", type=int, default=7200, help="longest a single unattended run may last, in seconds")
@@ -241,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             interval=args.interval, grace=args.grace, stale=args.stale, cooldown=args.cooldown, timeout=args.timeout,
             permission_mode=args.permission_mode, agent_args=shlex.split(args.agent_args), agent=args.agent or "claude",
             allow=args.allow, setup=args.setup, max_turn=args.max_turn, on_event=args.on_event, named_only=args.named_only, full=args.full,
+            notify=sys.stdout.isatty() and not args.once and not args.no_notify and not args.on_event,
         )
         try:
             if args.cmd == "up":
