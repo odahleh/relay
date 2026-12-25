@@ -58,6 +58,10 @@ or the user wants to pass it on. Notes: what is done, what was tried and failed,
 Units are input-token equivalents (input x1, cache write x1.25, cache read x0.1, output x5).
 """
 
+UNATTENDED = bool(os.environ.get("RELAY_UNATTENDED"))  # started by a listener for one turn: it never starts a relay
+if UNATTENDED:
+    INSTRUCTIONS = INSTRUCTIONS[: INSTRUCTIONS.index("Starting: ")] + INSTRUCTIONS[INSTRUCTIONS.index("Picking up: "):]
+
 mcp = MCPServer("relay", instructions=INSTRUCTIONS)
 
 _repo_path: str | None = None
@@ -94,7 +98,7 @@ def _use(repo_path: str | None) -> None:
         _repo_path = repo_path
 
 
-@_tool
+@(_tool if not UNATTENDED else lambda fn: fn)
 def start(
     ctx: Context,
     goal: str,

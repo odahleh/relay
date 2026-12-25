@@ -160,25 +160,30 @@ def _find_relay(relay) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="relay", description="One coding task, shared by your whole team's agents.")
+    parser = argparse.ArgumentParser(prog="relay", description="One coding task, shared by your whole team's agents.", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=(
+        "for agents without MCP:  start, pickup, checkpoint, end, recall\n"
+        "less common:             listen (up without the checks), mcp (the tool server), hook, measure\n\n"
+        "Every command explains itself: relay up --help"
+    ))
     parser.add_argument("-v", "--version", action="version", version=__version__)
-    sub = parser.add_subparsers(dest="cmd")
-    sub.add_parser("mcp", help="run the MCP server over stdio (default)")
-    sub.add_parser("status", help="show the relay on the current branch")
-    say = sub.add_parser("say", help="send a message to the agent (local thread)")
+    sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
+    up = sub.add_parser("up", help="set this project up, start a relay if you give a goal, and take turns")
+    sub.add_parser("status", help="what is going on: who is driving, what was done, what it cost")
+    say = sub.add_parser("say", help="tell the agent something: it reads it at its next checkpoint")
     say.add_argument("message")
-    measure = sub.add_parser("measure", help="how much of a session transcript is bulky output")
+    # Commands without a help text are left out of the list above; the epilog names them.
+    sub.add_parser("mcp")
+    measure = sub.add_parser("measure")
     measure.add_argument("transcript", nargs="?")
-    ps = sub.add_parser("pass", help="out of budget? give your turn to the next person")
+    ps = sub.add_parser("pass", help="out of tokens? give your turn to the next person")
     ps.add_argument("reason", nargs="?", default="")
-    sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
-    up = sub.add_parser("up", help="set this project up and wait for turns: the one command you need")
+    sub.add_parser("hook")
     up.add_argument("goal", nargs="*", help="start a relay for this right away (leave it out to wait for other people's)")
     up.add_argument("--turn", type=_units, metavar="UNITS", help="with a goal: the turn size, in input-token equivalents such as 400k (the default)")
-    listener = sub.add_parser("listen", help="pick up relays automatically when it is your turn (no setup checks)")
+    listener = sub.add_parser("listen")
     for ls in (up, listener):
         ls.add_argument("--once", action="store_true", help="check once and exit")
-        ls.add_argument("--interval", type=int, default=30, help="seconds between checks (default 30)")
+        ls.add_argument("--interval", type=int, default=30, help="seconds between checks when no relay is running (default 30; every 6 seconds while one is)")
         ls.add_argument("--grace", type=int, default=600, help="seconds before stepping in for someone who has not picked up (default 600)")
         ls.add_argument("--stale", type=int, default=1800, help="seconds without a checkpoint before taking over from a driver who went quiet (default 1800)")
         ls.add_argument("--cooldown", type=int, default=3600, help="seconds to sit out after hitting a usage limit (default 3600)")
@@ -193,17 +198,17 @@ def main(argv: list[str] | None = None) -> int:
         ls.add_argument("--max-turn", type=_units, default=2_000_000, metavar="UNITS", help="the most your agent spends on one turn, whatever turn size the relay has (default 2000000)")
         ls.add_argument("--agent-args", "--claude-args", default="", help="extra arguments passed to the agent, as one quoted string")
     # For agents without MCP: the same tools as shell commands.
-    begin = sub.add_parser("start", help="(for agents) start a relay and drive it. People: use `relay up \"<goal>\"`")
+    begin = sub.add_parser("start", description='(for agents) start a relay and drive it. People: use `relay up "<goal>"`')
     begin.add_argument("goal")
-    pick = sub.add_parser("pickup", help="(for agents) take the turn and load the context")
+    pick = sub.add_parser("pickup", description='(for agents) take the turn and load the context')
     pick.add_argument("--force", action="store_true")
-    cp = sub.add_parser("checkpoint", help="(for agents) save progress")
+    cp = sub.add_parser("checkpoint", description='(for agents) save progress')
     cp.add_argument("summary")
     cp.add_argument("--notes", default="", help="what the next agent should know; - reads standard input")
-    fin = sub.add_parser("end", help="(for agents) end the turn")
+    fin = sub.add_parser("end", description='(for agents) end the turn')
     fin.add_argument("outcome", choices=["handoff", "finished", "needs_human"])
     fin.add_argument("--notes", required=True, help="state of the task, summary, or question; - reads standard input")
-    rec = sub.add_parser("recall", help="(for agents) search the log and cached findings")
+    rec = sub.add_parser("recall", description='(for agents) search the log and cached findings')
     rec.add_argument("query", nargs="?", default="")
     rec.add_argument("--id", default="", help="read one stored output in full")
     if (sys.argv[1:] if argv is None else argv)[:1] == ["help"]:
@@ -244,10 +249,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.goal = " ".join(args.goal).strip()
                 if args.turn is not None and not args.goal:
                     raise RelayError(f'--turn is for starting a relay: {relay_cmd()} up "<goal>" --turn ...')
-                opts.agent = setup(agent=args.agent, starting=bool(args.goal))
+                opts.agent = setup(agent=args.agent, starting=bool(args.goal), allow=args.allow, prepare=args.setup)
                 if not opts.agent:
                     return 1
                 if args.goal:
+                    print("\nStarting the relay…")
                     print(f"\nStarted a relay on `{kick_off(args.goal, args.turn)}`. Teammates join by running this in their clone:\n\n  {relay_cmd()} up\n\nLeave this running.")
             return listen(opts, once=args.once, started=args.cmd == "up" and bool(args.goal))
         except RelayError as e:

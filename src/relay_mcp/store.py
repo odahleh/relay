@@ -234,6 +234,7 @@ def safe_name(branch: str) -> str:
 class Store:
     def __init__(self, repo: Repo):
         self.repo = repo
+        self._fetched = None
         self.lb = f"relay-log/{repo.branch}"
         self.wt = repo.relay_dir / "wt" / safe_name(repo.branch)
         self._remote_ref = f"refs/remotes/origin/{self.lb}"
@@ -266,7 +267,7 @@ class Store:
                     return
         git(r.top, "worktree", "prune", check=False)
         if r.has_remote:
-            git(r.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+            self._fetched = git(r.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
         has_local = git(r.top, "show-ref", "--verify", "-q", f"refs/heads/{self.lb}", check=False).returncode == 0
         has_remote = git(r.top, "show-ref", "--verify", "-q", self._remote_ref, check=False).returncode == 0
         self.wt.parent.mkdir(parents=True, exist_ok=True)
@@ -275,8 +276,8 @@ class Store:
         elif has_remote:
             git(r.top, "worktree", "add", "-q", "-b", self.lb, self.wt, f"origin/{self.lb}")
         elif create:
-            git(r.top, "worktree", "add", "-q", "--detach", self.wt)
-            git(self.wt, "checkout", "-q", "--orphan", self.lb)
+            git(r.top, "worktree", "add", "-q", "--detach", "--no-checkout", self.wt)
+            git(self.wt, "symbolic-ref", "HEAD", f"refs/heads/{self.lb}")
             git(self.wt, "read-tree", "--empty")  # an empty index, even where a sparse checkout hides paths
             git(self.wt, "clean", "-fdxq")
         else:
@@ -304,7 +305,8 @@ class Store:
         if not self.repo.has_remote:
             return
         ref = f"{self.lb}:{self.lb}"
-        p = git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        p, self._fetched = self._fetched, None
+        p = p or git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
         if p.returncode != 0:  # not on the remote yet, deleted from it, or offline
             if push and not self.withdrawn() and self.ahead():
                 git(self.wt, "push", "-q", "origin", ref, check=False)
@@ -351,7 +353,7 @@ class Store:
             p = git(self.wt, "push", "-q", "origin", ref, check=False)
         if p.returncode != 0:
             return p.stderr.strip()[:300] or "push failed"
-        git(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
+        git(self.repo.top, "update-ref", self._remote_ref, f"refs/heads/{self.lb}", check=False)
         self.withdrawn()  # notes that it is shared now
         return None
 

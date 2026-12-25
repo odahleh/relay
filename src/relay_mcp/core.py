@@ -727,7 +727,7 @@ class Relay:
         warnings: list[str] = []
         for f in findings or []:
             if isinstance(f, dict) and f.get("question") and f.get("finding"):
-                self.knowledge_put(str(f["question"]), str(f["finding"]), list(f.get("files") or []))
+                self.knowledge_put(str(f["question"]), str(f["finding"]), list(f.get("files") or []), loaded=True)
             else:
                 warnings.append("A finding was skipped: each needs `question`, `finding` and `files`.")
         if notes and commit_code and state.get("quantum") and os.environ.get("RELAY_UNATTENDED") and not warnings:
@@ -896,8 +896,9 @@ class Relay:
         self.store.commit("relay: inbox read")
         return "\n".join([text or "No new messages.", *[f"Warning: {w}" for w in warnings]])
 
-    def history(self, query: str = "", stretch: int | None = None, start: int = 0, count: int = 40, search_outputs: bool = False) -> str:
-        self._load()
+    def history(self, query: str = "", stretch: int | None = None, start: int = 0, count: int = 40, search_outputs: bool = False, loaded: bool = False) -> str:
+        if not loaded:
+            self._load()
         events = list(self.store.iter_events(stretch))
         if not query and stretch is None:
             per: dict[tuple[int, str], int] = {}
@@ -973,8 +974,16 @@ class Relay:
         known = self.knowledge_get(query)
         if query and known.startswith("No cached"):
             known = ""
-        log = self.history(query, None, start, count, search_outputs)
-        return "\n\n".join(p for p in ([f"## Cached findings\n{known}"] if known else []) + [f"## Session log\n{log}"])
+        log = self.history(query, None, start, count, search_outputs, loaded=True)
+        steps = self._steps(query) if query else ""
+        return "\n\n".join(p for p in ([f"## Cached findings\n{known}"] if known else []) + ([f"## Checkpoints\n{steps}"] if steps else []) + [f"## Session log\n{log}"])
+
+    def _steps(self, query: str) -> str:
+        """Checkpoints whose summary or notes mention every word of the query."""
+        words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2]
+        hits = [c for c in (self.store.load() or {}).get("checkpoints", [])
+                if words and all(w in f"{c['summary']} {c.get('notes', '')}".lower() for w in words)]
+        return "\n".join(f"{c['n']}. @{c['driver']} {c['summary']}" + (f"\n   notes: {_short(c['notes'], 600)}" if c.get("notes") else "") for c in hits[-8:])
 
     # -- knowledge cache ----------------------------------------------------
     def _hash(self, path: str) -> str:
@@ -991,8 +1000,9 @@ class Relay:
                 pass
         return out
 
-    def knowledge_put(self, question: str, finding: str, files: list[str]) -> str:
-        self._load()
+    def knowledge_put(self, question: str, finding: str, files: list[str], loaded: bool = False) -> str:
+        if not loaded:
+            self._load()
         rel = []
         for f in files or []:
             p = Path(f)
@@ -1011,7 +1021,8 @@ class Relay:
         kdir = self.store.wt / "knowledge"
         kdir.mkdir(exist_ok=True)
         (kdir / f"{entry['id']}.json").write_text(json.dumps(entry, indent=2, ensure_ascii=False) + "\n")
-        self.store.commit(f"relay: knowledge '{question[:50]}'")
+        if not loaded:  # a checkpoint commits it along with everything else
+            self.store.commit(f"relay: knowledge '{question[:50]}'")
         return f"Cached. It stays valid until one of these {len(rel)} file(s) changes."
 
     def knowledge_get(self, query: str = "") -> str:
