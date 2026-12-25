@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import codex
 from .core import MAX_GOAL, Relay
-from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, relay_cmd, stop_group
+from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
 from .store import NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
@@ -357,7 +357,7 @@ def _progress(repo: Repo, branch: str, state: dict, emit):
 
 def _line(text: str) -> None:
     if sys.stdout.isatty():
-        print(f"\r\033[K{text}"[:120], end="", flush=True)
+        print(f"\r\033[K{plain(text)}"[:120], end="", flush=True)
 
 
 def kick_off(goal: str, turn: int | None = None) -> str:
@@ -406,9 +406,18 @@ def _discard(repo: Repo, branch: str, head: str) -> None:
         git(repo.top, "push", "-q", "origin", "--delete", branch, check=False)
 
 
+def what_now(repo: Repo, branch: str) -> str:
+    """How to get at the finished code: on GitHub, a link that opens the pull request form."""
+    url = git(repo.top, "remote", "get-url", "origin", check=False).stdout.strip()
+    m = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
+    pr = f"\nOpen a pull request: https://github.com/{m[1]}/pull/new/{branch}" if m else ""
+    return f"The code is on `{branch}`.{pr}\nLook at it here: git fetch && git switch {branch}"
+
+
 def emitter(repo: Repo, opts: Options, say):
     """Events go to the terminal, to .git/relay/listen/events.log, and to --on-event if given."""
     def emit(event: str, branch: str, message: str, **extra) -> None:
+        message = plain(message)
         say(f"[{branch}] {message}")
         record = {"ts": now_iso(), "event": event, "branch": branch, "repo": str(repo.top), "message": message, **extra}
         try:
@@ -535,7 +544,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         seen = loc.get("listen", {}).get(branch)
         if seen and not seen.get("told_done"):  # only relays this listener took part in
             last = (state.get("handoffs") or [{}])[-1]
-            emit("finished", branch, f"finished by @{last.get('from')}. The code is on `{branch}`.", notes=last.get("notes") or "")
+            emit("finished", branch, f"finished by @{last.get('from')}." + ("" if state.get("parent") else f" {what_now(repo, branch)}"), notes=last.get("notes") or "")
             seen["told_done"] = True
             repo.save_local(loc)
             old = agent_folder(repo, branch)
@@ -553,7 +562,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             and (state.get("driver") or state.get("next")) and me not in (state.get("rotation") or [])
         ):
             if join(repo, branch, me):
-                emit("joined", branch, f"joined this open relay as @{me}; a turn comes when the current one ends")
+                if not state.get("parent"):
+                    goal = " ".join((state.get("goal") or "").split())
+                    goal = goal if len(goal) <= 160 else goal[:159] + "…"
+                    emit("joined", branch, f"joined this open relay as @{me}; a turn comes when the current one ends. The task: {goal}")
                 info["joined"] = True
                 repo.save_local(loc)
         if status == "parked":
@@ -732,7 +744,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     if status_after == "parked" and mine_last:
         emit("parked", branch, f"the agent needs a human. Its question:\n\n{last.get('notes') or ''}\n\n{how_to_answer(after)}\n", question=last.get("notes") or "", exit_code=code)
     elif status_after == "done":
-        emit("finished", branch, f"the relay is finished.\n\n{last.get('notes') or ''}\n\nThe code is on `{branch}`. To look at it: git switch {branch}\n", exit_code=code)
+        emit("finished", branch, f"the relay is finished.\n\n{last.get('notes') or ''}\n\n" + ("" if state.get("parent") else what_now(repo, branch) + "\n"), exit_code=code)
         loc = repo.local()
         loc.setdefault("listen", {}).setdefault(branch, {})["told_done"] = True
         repo.save_local(loc)

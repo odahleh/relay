@@ -24,6 +24,12 @@ def relay_cmd() -> str:
     return f"uvx --from {SOURCE} relay" if re.search(r"[/\\](?:archive|environments|builds)-v\d", sys.prefix) else "relay"
 
 
+def plain(text: str) -> str:
+    """Text from the shared log, safe to print: without what could move the cursor, set the clipboard or reorder the line."""
+    text = re.sub(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b(?:[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?)", "", text)
+    return re.sub("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", text)
+
+
 def run(args, cwd, check=True, input=None):
     try:
         p = subprocess.run(

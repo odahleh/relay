@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .gitutil import RelayError, git, relay_cmd
+from .gitutil import RelayError, git, plain, relay_cmd
 
 
 def _measure(path: str | None) -> str:
@@ -270,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd in ("start", "pickup", "checkpoint", "end", "recall"):
             said = _agent_command(args)
-            print(said)
+            print(plain(said))
             return 1 if said.startswith("NOT ENDED") else 0
         relay = Relay(resolve=False)  # a person's command is never the driving agent's session
         _find_relay(relay)
@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             if dedicated(wd):  # leave the branch free to be checked out
                 git(wd, "switch", "-q", "--detach", check=False)
         else:
-            print(relay.status() if args.cmd == "status" else relay.say(args.message))
+            print(plain(relay.status() if args.cmd == "status" else relay.say(args.message)))
         return 0
     except RelayError as e:
         print(f"relay: {e}", file=sys.stderr)
