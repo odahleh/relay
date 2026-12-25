@@ -2,19 +2,19 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/odahleh/relay/main/assets/hero-dark.svg">
-  <img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/hero-light.svg" width="880" alt="relay: one thread of work, scheduled across three teammates' accounts like a thread across CPU cores, with a context switch at each handoff.">
+  <img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/hero-light.svg" width="880" alt="relay: your team is the cpu. One task runs as a single thread across three teammates' accounts, switching at each handoff.">
 </picture>
 
 <p>
-  <b>Pool your team's coding agents into one task.</b><br>
-  Your agent works a turn on your account, a teammate's picks up on theirs with the full history, and so on until it's done.
+  <b>One coding task that runs across your whole team's accounts.</b><br>
+  Your agent does a turn on your tokens, context switches, and a teammate's picks up where it left off on theirs. Round robin until exit 0.
 </p>
 
 <p>
   <a href="https://github.com/odahleh/relay/actions/workflows/test.yml"><img src="https://github.com/odahleh/relay/actions/workflows/test.yml/badge.svg" alt="tests"></a>
-  <img src="https://img.shields.io/badge/release-v0.1_early-d29922?style=flat-square" alt="v0.1, early release">
-  <img src="https://img.shields.io/badge/python-3.10+-3fb950?style=flat-square" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/MCP-server-3fb950?style=flat-square" alt="MCP server">
+  <img src="https://img.shields.io/badge/release-v0.2-ffb224?style=flat-square" alt="v0.2">
+  <img src="https://img.shields.io/badge/python-3.10+-37d5ff?style=flat-square" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/MCP-server-ff5c9d?style=flat-square" alt="MCP server">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6e7781?style=flat-square" alt="MIT license"></a>
 </p>
 
@@ -40,6 +40,13 @@ That is all. Relay makes a branch, everyone running `relay up` joins by themselv
 
 You need [uv](https://docs.astral.sh/uv/), git, a git remote you all can push to, and a coding agent. The [`gh`](https://cli.github.com) CLI is optional: it gives you your GitHub name and lets relay post in issues and pull requests. For the short `relay` command, run `uv tool install git+https://github.com/odahleh/relay`.
 
+<div align="center">
+<br>
+<img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/relay.gif" width="480" alt="Animation: three accounts' tokens are spent turn by turn on one task, which becomes a single thread and exits 0.">
+<br>
+<sub>Illustration: one task, three accounts, one turn at a time.</sub>
+</div>
+
 ## Works with
 
 | Agent | | Tested |
@@ -54,7 +61,7 @@ Mix them freely: the log is the same whoever drives. For other agents, turns are
 <br>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/odahleh/relay/main/assets/thread-dark.svg">
-  <img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/thread-light.svg" width="880" alt="Trace of one task: start, checkpoints, a teammate's message, yields from alice to bob to cara, and a clean exit.">
+  <img src="https://raw.githubusercontent.com/odahleh/relay/main/assets/thread-light.svg" width="880" alt="Trace of one task: start, checkpoints, a teammate's message, yields from you to sam to kai, and a clean exit.">
 </picture>
 <br>
 <sub>Illustration. Each line is a comment relay posts in the issue or pull request you already use; reply there to steer.</sub>
@@ -100,7 +107,7 @@ The single agent also wrote more, so don't read this as "relay is cheaper". Read
 - **It pushes to your repository.** Each checkpoint commits the whole working copy to the feature branch, and the agent's conversation goes to a `relay-log/<branch>` branch that anyone with repo access can read. Secret redaction is best-effort. See [SECURITY.md](SECURITY.md).
 - **Teammates steer your agent.** Relay with people you would give push access to.
 - **Let it run your tests.** Unattended Claude Code agents can edit files but not run commands until you say which: `relay up --allow "npm test"`.
-- **Early (v0.1).** It has run small real tasks and a lot of simulated ones. Start with something low-stakes.
+- **It is new.** Tested on small real tasks, 16-stage builds with live agents, and a suite of failure cases. Its work arrives on a branch, so review it like any other.
 
 ## More
 

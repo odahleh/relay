@@ -14,6 +14,9 @@ if plan == "noop":
 if plan == "limit":  # the account has nothing left: the agent cannot even start
     print("Claude usage limit reached. Your limit will reset at 3pm.")
     sys.exit(1)
+if plan == "crash":  # fails for a reason relay does not know
+    print("Something new went wrong")
+    sys.exit(1)
 if plan == "logged-out":
     print("Failed to authenticate: OAuth session expired and could not be refreshed")
     sys.exit(1)
@@ -22,6 +25,10 @@ print(Relay(str(wd)).pickup(force="force=true" in os.environ.get("RELAY_PROMPT",
 if plan == "limit-midturn":
     (wd / "app.py").open("a").write("# half-done\n")
     print("API Error: 429 rate_limit_error")
+    sys.exit(1)
+if plan == "crash-midturn":
+    (wd / "app.py").open("a").write("# half-done\n")
+    print("Something new went wrong")
     sys.exit(1)
 if plan == "die-midturn":  # the machine goes away without a word
     (wd / "app.py").open("a").write("# lost work\n")

@@ -44,8 +44,9 @@ flowchart LR
 | | |
 | --- | --- |
 | **The agent cannot start** | If someone's agent is logged out or missing, their turn passes to the next person and their listener says what to run. With nobody else around, it waits and tries again. |
+| **Someone's agent keeps failing** | After two failed runs, for whatever reason, the turn passes to the next person. The relay only asks for a human when everyone's agent has failed. |
 | **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
-| **It gets stuck** | If an unattended agent exits twice without progress, the relay parks itself and says so in the thread. |
+| **It gets stuck** | If an unattended agent ends normally twice without progress, the relay parks itself and says so in the thread. |
 | **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
 
 ## Knowing what the listener did
@@ -185,7 +186,7 @@ Five tools, so the relay itself costs little context. People use the `relay` com
 - **Checkpoints run `git add -A`** on your feature branch. Keep secrets and junk in `.gitignore`.
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
 - **Hands-free mode needs each person's machine on** with `relay up` running. It has run a handful of small real tasks so far, one of them with two people on two accounts. Start with something low-stakes.
-- **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 and codex-cli 0.180 but never against a real limit. If it misses, the relay parks for a human instead of passing on.
+- **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 and codex-cli 0.180 but never against a real limit. If it misses, the turn still passes on, after a second failed run.
 - **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under the default 400k waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.
 - The transcript formats of Claude Code and Codex are internal and may change; relay skips what it does not recognise.
