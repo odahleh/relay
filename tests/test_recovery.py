@@ -67,7 +67,9 @@ def test_a_deleted_log_stays_deleted(world, monkeypatch):
     sh(world.a, "git", "push", "-q", "origin", "--delete", f"relay-log/{RR}")
     listen_as(world, monkeypatch, "bob", "noop")
     listen_as(world, monkeypatch, "alice", "noop")
-    world.as_("alice", ta).status()
+    for command in ("status", "pickup"):
+        with pytest.raises(RelayError, match="deleted"):
+            getattr(world.as_("alice", ta), command)()
     assert "relay-log" not in sh(world.remote, "git", "branch")
 
 

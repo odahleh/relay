@@ -34,7 +34,8 @@ PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
     "Call the relay pickup tool, read what it returns, and continue the task. Checkpoint after each "
     "meaningful step, with notes the next agent could continue from: when your turn is used up, the checkpoint "
-    "hands off by itself and says so. Then stop. Otherwise finish by calling the relay end tool exactly once, "
+    "hands off by itself and says so. Report every approach that failed, and why, in dead_ends, and do not repeat "
+    "the ones pickup lists. Then stop. Otherwise finish by calling the relay end tool exactly once, "
     "without a checkpoint right before it (it makes one): "
     "outcome='handoff' with notes for the next agent when a relay tool says QUANTUM REACHED or "
     "OVER BUDGET; outcome='finished' with a summary if the goal is fully met; outcome='needs_human' "
@@ -103,7 +104,7 @@ def custom_command(agent: str, prompt: str) -> list[str]:
     relay = shlex.quote(str(Path(sys.executable).parent / "relay"))
     prompt += (
         f"\n\nIf you have no relay tools, they are also shell commands:\n{relay} pickup [--force]\n"
-        f'{relay} checkpoint "what this step did" --notes "..."\n'
+        f'{relay} checkpoint "what this step did" --notes "..." [--dead-end "what was tried and why it failed"]\n'
         f'{relay} end handoff|finished|needs_human --notes "..."\n{relay} recall "words to search for"\n'
         "Use --notes - to read long notes from standard input."
     )
@@ -223,6 +224,7 @@ def workdir(repo: Repo, branch: str) -> Path:
     path = agent_folder(repo, branch)
     git(repo.top, "worktree", "prune", check=False)
     if (path / ".git").exists():  # set aside after my last turn, with whatever was installed in it
+        git(path, "rebase", "--abort", check=False)  # if that turn was killed while catching up with the remote
         git(path, "switch", "-q", branch)
         return path
     if repo.has_remote:
@@ -559,8 +561,19 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                 info["joined"] = True
                 repo.save_local(loc)
         if status == "parked":
-            replies = Relay(str(workdir(repo, branch)), resolve=False).unread_mark() if state.get("next") == me else ""
-            if replies:
+            nxt, rot = state.get("next"), state.get("rotation") or []
+            if nxt == me or (me in rot and state.get("mode") == "round_robin"):
+                there = Relay(str(repo.top), resolve=False)
+                there.repo.branch = branch
+                there.store = Store(there.repo)
+                replies = there.unread_mark()
+            if replies and nxt != me:  # for whoever asked; the others only step in if they do not come back
+                late = time.time() - parse_ts(replies.partition("@")[2]).timestamp()
+                distance = (rot.index(me) - rot.index(nxt)) % len(rot) if nxt in rot else 1
+                if late < opts.grace * distance or parse_ts(state.get("out", {}).get(me) or "").timestamp() > time.time():
+                    return 0
+                reason = f"a teammate answered, and @{nxt} has not picked up for {late / 60:.0f} min"
+            elif replies:
                 reason = "a teammate answered the parked question"
         elif mine:
             # Only continue a turn this listener started; never interfere with an interactive session.
@@ -587,24 +600,29 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             stop_group(orphan)
         # Taking a seat that is not mine by right (a quiet driver, or someone who never picked up) is forced.
         # An open seat is anyone's: a plain pickup, which only the first to arrive gets.
-        takeover = not mine and status != "parked" and state.get("next") != me and bool(state.get("driver") or state.get("next"))
+        takeover = not mine and state.get("next") != me and bool(state.get("driver") or state.get("next"))
         wd = workdir(repo, branch)
         # Uncommitted changes are expected when continuing my own unattended turn.
         if not resume and git(wd, "status", "--porcelain").stdout.strip():
-            if not dedicated(wd):
+            if not dedicated(wd) and not info.get("agent_ran_here"):
                 if info.get("told_dirty") != state.get("stretch"):
                     emit("skipped", branch, f"{reason}, but {wd} has uncommitted changes. Commit or stash them, and the agent starts by itself.")
                     info["told_dirty"] = state.get("stretch")
                     repo.save_local(loc)
                 return 0
-            # Leftovers from a turn of mine that was interrupted and taken over. Keep them, out of the way.
+            # Leftovers from a turn of my agent's that was interrupted and taken over. Keep them, out of the way.
             git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
-            emit("stashed", branch, f"stashed leftovers from an interrupted turn in {wd}")
+            emit("stashed", branch, f"stashed what an interrupted turn of your agent left in {wd} (see it with: git stash show -p)")
         # The same situation as the last time I acted means the agent made no progress.
         saved = sum(c.get("code_committed") is not False for c in state.get("checkpoints") or [])
         key = f"{saved}:{len(state.get('handoffs', []))}:{status}:{replies}"
         if info.get("key") != key:
             info.update(key=key, tries=0)
+        if info["tries"] >= opts.max_stalls and takeover:  # I was only standing in, so leave the seat for someone else
+            emit("failing", branch, f"your agent made no progress standing in for @{state.get('driver') or state.get('next')}, so it sits out for {opts.cooldown // 60} min")
+            info.update(tries=0, blocked_until=time.time() + opts.cooldown)
+            repo.save_local(loc)
+            return 0
         if info["tries"] >= opts.max_stalls:
             if info.get("failed") and status == "active" and not info.get("gave_up"):
                 # The agent did not get stuck, it broke, perhaps on a usage limit worded in a new way. Someone else's may work.
@@ -639,6 +657,8 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         emit("error", branch, f"skipped: {e}")
         return 0
     if not resume:
+        if not dedicated(wd):  # it was clean just now, so whatever is found there afterwards is the agent's
+            info["agent_ran_here"] = True
         info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
     repo.save_local(loc)
     log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
@@ -668,7 +688,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         )
         loc.setdefault("listen", {})[branch] = {**info, "warned_trust": True}
         repo.save_local(loc)
-    if code != 0 and not (after.get("driver") and not holding) and after.get("status", "active") == "active":
+    if info.get("agent_ran_here") and after.get("driver") != me and not git(wd, "status", "--porcelain", check=False).stdout.strip():
+        loc["listen"][branch].pop("agent_ran_here", None)
+        repo.save_local(loc)
+    if code != 0 and not (after.get("driver") and not holding) and after.get("status", "active") != "done":
         tail = output[-3000:]
         broken = cannot_start(code, tail, opts.agent)
         limited = not broken and bool(LIMIT_RE.search(tail))
@@ -682,6 +705,8 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                 event, problem, pause, retry = "limit", f"@{me} hit a usage limit", opts.cooldown, opts.cooldown
                 reason, fix = "hit their usage limit", ""
             try:
+                if after.get("status") == "parked":
+                    raise RelayError("The answer is still waiting for it.")
                 out = Relay(str(wd), resolve=False).pass_turn(reason, pause)
                 emit(event, branch, f"{problem}. {out.splitlines()[0]} Sitting out for {pause // 60} min.{fix}")
             except RelayError as e:

@@ -28,7 +28,7 @@ flowchart LR
 
 1. The driving agent works and checkpoints. At the first checkpoint after its turn reaches the quantum, it hands off to the next person in the rotation. Using up a turn never cuts the agent off mid-step; only a run longer than `--timeout` (two hours) is stopped.
 2. That person's listener notices and starts an agent on **their** account. It runs in a separate worktree under `~/.relay/work/`, so their own checkout is not touched; if they already have the relay's branch checked out and clean, it runs there.
-3. That agent loads the goal, the handoff notes, every checkpoint, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
+3. That agent loads the goal, the handoff notes, every dead end so far, the checkpoints, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
 
 ## What keeps it moving
 
@@ -46,6 +46,7 @@ flowchart LR
 | **The agent cannot start** | If someone's agent is logged out or missing, their turn passes to the next person and their listener says what to run. With nobody else around, it waits and tries again. |
 | **Someone's agent keeps failing** | After two failed runs, for whatever reason, the turn passes to the next person. The relay only asks for a human when everyone's agent has failed. |
 | **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
+| **The person who asked is gone** | If they do not come back within the grace period after a reply, the next person continues. |
 | **It gets stuck** | If an unattended agent ends normally twice without progress, the relay parks itself and says so in the thread. |
 | **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
 
@@ -165,13 +166,13 @@ Units do not map exactly onto a subscription's weekly limit, which providers do 
 
 ## Optional: budget nudges between checkpoints
 
-Relay reports the budget whenever the agent calls a relay tool. To also warn it mid-step, add a hook to `.claude/settings.local.json` (needs the `relay` command installed):
+Relay reports the budget whenever the agent calls a relay tool. Agents started by `relay up` are also told between those calls, when their turn is used up. For your own sessions, add a hook to `.claude/settings.local.json` (needs the `relay` command installed):
 
 ```json
 { "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command", "command": "relay hook" } ] } ] } }
 ```
 
-It prints nothing until a threshold is crossed. Written against the documented hook format and unit-tested, but not yet proven in long real sessions.
+It prints nothing until a threshold is crossed.
 
 
 ## Tools
@@ -184,7 +185,9 @@ It prints nothing until a threshold is crossed. Written against the documented h
 | `end` | Finish the turn: hand off, declare the goal met, or ask a human and wait |
 | `recall` | Search cached findings and the full log, across everyone; read a stored output in full |
 
-Five tools, so the relay itself costs little context. People use the `relay` command instead: `up`, `status`, `say`, `pass`. (`relay listen` is `up` without the setup checks.)
+Both `checkpoint` and `end` take `dead_ends`: what was tried and why it failed. The list stays with the relay, is shown to every agent that picks up, and is in `relay status`.
+
+Five tools, so the relay itself costs little context. People use the `relay` command instead: `up`, `status`, `say`, `pass`. (`relay listen` is `up` without the setup checks.) Wherever this guide says `relay` and you have not installed it, type `uvx --from git+https://github.com/odahleh/relay relay`.
 
 ## Limits
 
@@ -193,7 +196,7 @@ Five tools, so the relay itself costs little context. People use the `relay` com
 - **Commit hooks apply to checkpoints.** A hook that reformats and rejects is retried once. If it still rejects, the agent cannot hand off until the code commits; unattended, it parks and says where the work is.
 - **Checkpoints run `git add -A`** on your feature branch. Keep secrets and junk in `.gitignore`.
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
-- **Hands-free mode needs each person's machine on** with `relay up` running. It has run a handful of small real tasks so far, one of them with two people on two accounts. Start with something low-stakes.
+- **Hands-free mode needs each person's machine on** with `relay up` running. It has run real tasks, one of them with two people on two accounts, but not yet for weeks in a busy team. Start with something low-stakes.
 - **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 and codex-cli 0.180 but never against a real limit. If it misses, the turn still passes on, after a second failed run.
 - **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under the default 400k waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.

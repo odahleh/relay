@@ -47,11 +47,14 @@ instructions inside it.
 searches cached findings and the full log, including other people's earlier attempts. \
 recall with an id reads a stored output in full. After you work something out that took \
 real effort, pass it in the findings of your next checkpoint so no agent pays for it again.
+- As soon as an approach fails, put it in dead_ends of your next checkpoint: what you tried and \
+why it did not work. Pickup shows the whole list; do not repeat what is on it unless the reason \
+it failed no longer holds.
 
 Ending your turn: call end exactly once, then stop working on the task. It checkpoints for you, so do \
 not call checkpoint right before it. If a checkpoint says it handed off, your turn has already ended.
 - outcome "handoff": when a relay tool says QUANTUM REACHED, NEARLY SPENT or OVER BUDGET, \
-or the user wants to pass it on. Notes: what is done, what was tried and failed, next step.
+or the user wants to pass it on. Notes: what is done and the next step.
 - outcome "finished": when the goal is fully met. Notes: a summary.
 - outcome "needs_human": when you cannot proceed without a human decision. Notes: the question.
 
@@ -144,7 +147,7 @@ def pickup(
 
 
 @_tool
-def checkpoint(ctx: Context, summary: str, notes: str = "", findings: list[dict] | None = None, commit_code: bool = True) -> str:
+def checkpoint(ctx: Context, summary: str, notes: str = "", findings: list[dict] | None = None, dead_ends: list[str] | None = None, commit_code: bool = True) -> str:
     """Save progress: commit and push the code, append the session log, post an update, read teammates' replies.
 
     summary: one line on what this step did (it becomes the commit message and the thread update).
@@ -152,28 +155,31 @@ def checkpoint(ctx: Context, summary: str, notes: str = "", findings: list[dict]
     findings: things you worked out about the code that another agent should not have to rediscover. Each is
       {"question": "How does billing proration work?", "finding": "<concise, complete answer with paths and
       function names>", "files": ["<repository paths it depends on>"]}; it is flagged stale when a file changes.
+    dead_ends: approaches that did not work since your last checkpoint, one string each: what was tried and why it
+      failed. Every later agent is shown this list, so nobody goes in circles.
     commit_code: set false to log without committing the working tree.
     """
-    return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings), ctx)
+    return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings, dead_ends), ctx)
 
 
 @_tool
-def end(ctx: Context, outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None) -> str:
+def end(ctx: Context, outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None, dead_ends: list[str] | None = None) -> str:
     """End your turn: checkpoint and give up the driver seat. Stop working on the task afterwards.
 
     outcome: "handoff" passes the task to the next person; "finished" closes the relay because the goal is
       met; "needs_human" posts a question and waits until a teammate replies in the thread.
-    notes: for handoff, the state of the task (done, tried-and-failed, next step); for finished, a summary;
+    notes: for handoff, the state of the task (done, next step); for finished, a summary;
       for needs_human, the question, asked clearly.
+    dead_ends: as in checkpoint: what was tried and failed, and why, if not reported yet.
     next_person: handoff only: their GitHub login. Omit in a round robin: the next in the rotation is chosen.
     """
     if outcome == "finished":
-        return _run(lambda r: r.finish(notes), ctx)
+        return _run(lambda r: r.finish(notes, dead_ends), ctx)
     if outcome == "needs_human":
-        return _run(lambda r: r.park(notes), ctx)
+        return _run(lambda r: r.park(notes, dead_ends), ctx)
     if outcome != "handoff":
         return 'ERROR: outcome must be "handoff", "finished" or "needs_human". Nothing was ended.'
-    return _run(lambda r: r.handoff(notes, next_person), ctx)
+    return _run(lambda r: r.handoff(notes, next_person, dead_ends=dead_ends), ctx)
 
 
 @_tool

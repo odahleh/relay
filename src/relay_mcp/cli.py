@@ -130,11 +130,11 @@ def _agent_command(args) -> str:
     if args.cmd == "pickup":
         return relay.pickup(force=args.force)
     if args.cmd == "checkpoint":
-        return relay.checkpoint(args.summary, notes)
+        return relay.checkpoint(args.summary, notes, dead_ends=args.dead_end)
     if args.cmd == "recall":
         return relay.recall(args.query, args.id)
     end = {"handoff": relay.handoff, "finished": relay.finish, "needs_human": relay.park}[args.outcome]
-    return end(notes)
+    return end(notes, dead_ends=args.dead_end)
 
 
 def _find_relay(relay) -> None:
@@ -208,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     fin = sub.add_parser("end", description='(for agents) end the turn')
     fin.add_argument("outcome", choices=["handoff", "finished", "needs_human"])
     fin.add_argument("--notes", required=True, help="state of the task, summary, or question; - reads standard input")
+    for ender in (cp, fin):
+        ender.add_argument("--dead-end", action="append", default=[], metavar="TEXT", help="something that was tried and failed, and why (repeatable); every later agent sees it")
     rec = sub.add_parser("recall", description='(for agents) search the log and cached findings')
     rec.add_argument("query", nargs="?", default="")
     rec.add_argument("--id", default="", help="read one stored output in full")

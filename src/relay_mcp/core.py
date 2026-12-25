@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .gitutil import RelayError, git, now_iso, parse_ts, relay_cmd
+from .gitutil import RelayError, git, locked, now_iso, parse_ts, relay_cmd
 from .store import NAME, _shared, own_case, render, Repo, safe_name, Store
 from .thread import GitHubThread, LocalThread, flush_outbox, parse_thread_arg, thread_repo
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
@@ -213,6 +214,7 @@ class Relay:
         except RelayError:  # someone else got there first, so this never happened: do not announce it
             self.repo.save_outbox([row for row in self.repo.outbox() if row not in self._queued])
             raise
+        self._save_local()
         if err:
             warnings.append(
                 f"The relay log was NOT pushed ({err}). It is saved on this machine and goes out with the next "
@@ -287,10 +289,16 @@ class Relay:
         stats["events"] += n
         stats["raw_chars"] += raw
         stats["stored_chars"] += stored
-        self._save_local()
-        return n
+        return n  # the new offsets are saved once the events are committed
 
     def _require_driver(self, state: dict) -> None:
+        mine = os.environ.get("RELAY_SESSION_ID")
+        if state.get("driver") == self.me and state.get("driver_session", mine) != mine:
+            raise RelayError(
+                f"Another session of @{self.me} has this turn now. Stop working on this task."
+                if os.environ.get("RELAY_UNATTENDED") else
+                f"An agent that `relay up` started for you (@{self.me}) has this turn. Call pickup if you want to take it over in this session."
+            )
         if state.get("driver") != self.me:
             if state.get("status") == "done":
                 raise RelayError("This relay is finished. There is nothing more to do on it.")
@@ -324,7 +332,10 @@ class Relay:
                         + ". Run `git fetch` and `git switch` to that branch first."
                     ) from None
             raise e
+        self.store.discard_leftovers()
         self.store.sync()
+        if self.store.withdrawn():
+            raise RelayError("Somebody deleted this relay's log from the remote, so the relay is over. Stop working on it.")
         self.store.refuse_links()
         state = self.store.load()
         if not state:
@@ -352,6 +363,24 @@ class Relay:
         for n in names:
             if not NAME.fullmatch(n):
                 raise RelayError(f"`{n[:60]}` is not a GitHub login. Nothing was changed.")
+
+    # -- dead ends ----------------------------------------------------------
+    def _note_dead_ends(self, state: dict, items) -> int:
+        """Keep what was tried and failed for every later agent, not only for the next one."""
+        kept, added = state.setdefault("dead_ends", []), 0
+        for item in [items] if isinstance(items, (str, dict)) else items or []:
+            text = ": ".join(str(v) for v in item.values() if v) if isinstance(item, dict) else str(item)
+            text = _short(clean(text, MAX_SUMMARY), MAX_SUMMARY)
+            if text and text.lower() not in (d["what"].lower() for d in kept):
+                kept.append({"what": text, "by": self.me, "stretch": state["stretch"], "ts": now_iso()})
+                added += 1
+        return added
+
+    @staticmethod
+    def _dead_ends(state: dict, limit: int = 25) -> list[str]:
+        rows = state.get("dead_ends") or []
+        out = [f"- {_short(d['what'], 300)} (@{d['by']}, turn {d.get('stretch', '?')})" for d in rows[-limit:]]
+        return ([f"({len(rows) - limit} earlier ones not shown; search with recall)"] if len(rows) > limit else []) + out
 
     # -- operations ---------------------------------------------------------
     def start(self, goal, budget_units=None, thread="local", teammates=None, include_prior_session=False, quantum_units=None) -> str:
@@ -399,6 +428,7 @@ class Relay:
             r = self.repo
         if quantum_units is None:
             quantum_units = DEFAULT_QUANTUM
+        self.store._shared_mark.unlink(missing_ok=True)  # an earlier relay of this name is history
         self.store.ensure(create=True)
         self.store.sync()
         rotation = [self.me, *dict.fromkeys(others)]
@@ -465,7 +495,11 @@ class Relay:
             self.store.ensure(create=False)
         except RelayError:
             return None
+        self.store.discard_leftovers()
         self.store.sync()
+        if self.store.withdrawn():
+            self.store.retire()
+            return None
         return self.store.load()
 
     def pickup(self, budget_units=None, force=False, trail_tokens=None) -> str:
@@ -588,6 +622,9 @@ class Relay:
         if state["handoffs"]:
             h = state["handoffs"][-1]
             out += ["", f"## Handoff notes from @{h['from']} ({h['ts']})", h.get("notes", "") or "(none)"]
+        dead = self._dead_ends(state)
+        if dead:
+            out += ["", "## Dead ends: already tried on this relay and failed. Do not try them again unless what made them fail has changed", *dead]
         cps = state["checkpoints"]
         if cps:
             out += ["", "## Checkpoints so far"]
@@ -718,9 +755,10 @@ class Relay:
         state["checkpoints"].append(cp)
         return cp
 
-    def checkpoint(self, summary: str, notes: str = "", commit_code: bool = True, findings: list[dict] | None = None) -> str:
+    def checkpoint(self, summary: str, notes: str = "", commit_code: bool = True, findings: list[dict] | None = None, dead_ends=None) -> str:
         state = self._load()
         self._require_driver(state)
+        self._note_dead_ends(state, dead_ends)
         summary, notes = clean(summary, MAX_SUMMARY), clean(notes, MAX_NOTES)
         if not summary:
             raise RelayError("Give the checkpoint a one-line summary of what this step did.")
@@ -815,9 +853,10 @@ class Relay:
         out.append("You are no longer driving. Stop working on this task now.")
         return "\n".join(out)
 
-    def handoff(self, notes: str, next_person: str | None = None, summary: str = "") -> str:
+    def handoff(self, notes: str, next_person: str | None = None, summary: str = "", dead_ends=None) -> str:
         state = self._load()
         self._require_driver(state)
+        noted = self._note_dead_ends(state, dead_ends)
         nxt = (next_person or "").strip().lstrip("@") or self._next_in_rotation(state)
         self._check_names([nxt] if nxt else [])
         lb = self._lb()
@@ -826,6 +865,9 @@ class Relay:
             if frac is not None and frac < 0.85:  # every handoff costs the next agent a read-in, so do not spend one early
                 lb["early"] = True
                 self._save_local()
+                if noted:
+                    self.store.save(state)
+                    self._commit(f"relay: dead ends noted by {self.me}", [])
                 return (
                     f"NOT ENDED: only {frac:.0%} of your turn is used, and you are still driving. Keep working on the goal; the "
                     "checkpoint that uses up the turn hands off by itself. If the goal is met, call end with outcome='finished'. "
@@ -835,9 +877,10 @@ class Relay:
         first = re.split(r"(?<=[.!?])\s|\n", clean(notes, MAX_NOTES).strip(), maxsplit=1)[0]
         return self._release(state, "handoff", notes, nxt, summary or first or "Handoff")
 
-    def finish(self, summary: str) -> str:
+    def finish(self, summary: str, dead_ends=None) -> str:
         state = self._load()
         self._require_driver(state)
+        self._note_dead_ends(state, dead_ends)
         inbox = self._inbox(state)
         if "|" in inbox:  # nobody drives after this, so nobody would ever read it
             self.store.save(state)
@@ -848,9 +891,10 @@ class Relay:
             )
         return self._release(state, "finish", summary, None, "Finished: " + _short(clean(summary, MAX_NOTES), 80))
 
-    def park(self, question: str) -> str:
+    def park(self, question: str, dead_ends=None) -> str:
         state = self._load()
         self._require_driver(state)
+        self._note_dead_ends(state, dead_ends)
         return self._release(state, "park", question, self.me, "Parked: waiting on a human")
 
     def pass_turn(self, why: str = "", cooldown: int = 3600, alone: bool = False) -> str:
@@ -981,9 +1025,11 @@ class Relay:
     def _steps(self, query: str) -> str:
         """Checkpoints whose summary or notes mention every word of the query."""
         words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2]
-        hits = [c for c in (self.store.load() or {}).get("checkpoints", [])
+        state = self.store.load() or {}
+        failed = [d for d in state.get("dead_ends") or [] if words and all(w in d["what"].lower() for w in words)]
+        hits = [c for c in state.get("checkpoints", [])
                 if words and all(w in f"{c['summary']} {c.get('notes', '')}".lower() for w in words)]
-        return "\n".join(f"{c['n']}. @{c['driver']} {c['summary']}" + (f"\n   notes: {_short(c['notes'], 600)}" if c.get("notes") else "") for c in hits[-8:])
+        return "\n".join([f"Dead end: {d['what']} (@{d['by']})" for d in failed[-8:]] + [f"{c['n']}. @{c['driver']} {c['summary']}" + (f"\n   notes: {_short(c['notes'], 600)}" if c.get("notes") else "") for c in hits[-8:]])
 
     # -- knowledge cache ----------------------------------------------------
     def _hash(self, path: str) -> str:
@@ -1079,6 +1125,9 @@ class Relay:
         for c in state["checkpoints"][-5:]:
             flag = " (code NOT committed)" if c.get("code_committed") is False else " (code NOT pushed)" if c.get("code_pushed") is False else ""
             out.append(f"  checkpoint {c['n']} [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}{flag}")
+        dead = self._dead_ends(state, 8)
+        if dead:
+            out += ["Dead ends (tried, did not work):", *(f"  {d}" for d in dead)]
         last = state["handoffs"][-1] if state.get("handoffs") else None
         if last and not state.get("driver") and state.get("status") != "done":
             label = f"Question from @{last['from']}'s agent" if state.get("status") == "parked" else f"Handoff notes from @{last['from']}"
@@ -1130,3 +1179,19 @@ class Relay:
                 f"Run `{relay_cmd()} up` to join, then say it again."
             )
         return "Sent."
+
+
+def _one_at_a_time(name: str):
+    whole = getattr(Relay, name)
+
+    @functools.wraps(whole)
+    def op(self, *args, **kwargs):
+        with locked(self.repo.relay_dir / "log.lock"):
+            return whole(self, *args, **kwargs)
+
+    return op
+
+
+# Each of these reads the log, changes it and pushes it. `relay say` can run while an agent checkpoints.
+for _name in ("start", "pickup", "checkpoint", "handoff", "finish", "park", "pass_turn", "inbox", "unread_mark", "recall", "history", "expand", "knowledge_put", "knowledge_get", "status", "say"):
+    setattr(Relay, _name, _one_at_a_time(_name))

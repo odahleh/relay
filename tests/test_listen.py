@@ -181,7 +181,7 @@ def test_quiet_driver_is_taken_over(world, monkeypatch):
     assert "lost work" not in sh(world.remote, "git", "show", "feature/rr:app.py")
     # Bob's machine comes back. His half-finished edits are set aside, not lost, and he takes his turn.
     n, said = listen_as(world, monkeypatch, "bob", "finish")
-    assert n == 1 and "stashed leftovers" in said[0]
+    assert n == 1 and "stashed what an interrupted turn" in said[0]
     assert state_of(world)["status"] == "done"
 
 

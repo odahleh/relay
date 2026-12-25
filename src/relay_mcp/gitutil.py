@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 
@@ -26,7 +27,8 @@ def relay_cmd() -> str:
 def run(args, cwd, check=True, input=None):
     try:
         p = subprocess.run(
-            [str(a) for a in args], cwd=str(cwd), input=input, capture_output=True, text=True, errors="replace"
+            [str(a) for a in args], cwd=str(cwd), input=input, capture_output=True, text=True, errors="replace",
+            env={**os.environ, "LANGUAGE": "en"},  # relay reads what git says, so git must say it in English
         )
     except FileNotFoundError:
         raise RelayError(f"`{args[0]}` is not installed or not on PATH.")
@@ -38,6 +40,42 @@ def run(args, cwd, check=True, input=None):
 
 def git(cwd, *args, check=True, input=None):
     return run(["git", *args], cwd, check=check, input=input)
+
+
+_locks: dict[str, list] = {}  # path -> [open file, how many times this process holds it]
+
+
+@contextmanager
+def locked(path, wait: float = 60):
+    """One relay command at a time per clone. Released by the system if the process dies."""
+    key = str(path)
+    if key in _locks:
+        _locks[key][1] += 1
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = path.open("w")
+        try:
+            import fcntl
+
+            end = time.time() + wait
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() > end:
+                        f.close()
+                        raise RelayError("another relay command is still running in this clone. Try again in a moment.") from None
+                    time.sleep(0.05)
+        except ImportError:  # Windows
+            pass
+        _locks[key] = [f, 1]
+    try:
+        yield
+    finally:
+        _locks[key][1] -= 1
+        if not _locks[key][1]:
+            _locks.pop(key)[0].close()
 
 
 def _started(pid: int) -> str:

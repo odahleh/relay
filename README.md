@@ -38,6 +38,8 @@ or by putting it straight in the command: `relay up "make search results load in
 
 That is all. Relay makes a branch, everyone running `relay up` joins by themselves, and they take turns. Nobody names teammates, sets a turn size or says go. It stops when the task is finished or it needs a human, and then it asks.
 
+Anyone can steer with `relay say "use the new API"`, look in with `relay status`, and give their turn away with `relay pass`.
+
 You need [uv](https://docs.astral.sh/uv/), git, a git remote you all can push to, and a coding agent. The [`gh`](https://cli.github.com) CLI is optional: it gives you your GitHub name and lets relay post in issues and pull requests. For the short `relay` command, run `uv tool install git+https://github.com/odahleh/relay`.
 
 <div align="center">
@@ -78,6 +80,7 @@ Relay treats the task like a thread and your accounts like cores.
 | **Core** | A teammate's account; each pays for the time it runs |
 | **Time slice** | A turn, sized in units of usage |
 | **Context switch** | A handoff. The next agent loads the goal, every checkpoint and the recent work |
+| **Branch history** | A list of dead ends: what was tried, and why it failed. Every later agent sees all of it, so nobody goes in circles |
 | **Shared memory** | The session log on a git branch, not just a summary. Search it, or read any step in full |
 | **Blocked** | Needs a human: the agent asks in the thread and waits for a reply |
 
@@ -107,7 +110,7 @@ The single agent also wrote more, so don't read this as "relay is cheaper". Read
 - **It pushes to your repository.** Each checkpoint commits the whole working copy to the feature branch, and the agent's conversation goes to a `relay-log/<branch>` branch that anyone who can read the repository can read. On a public repository, that is everyone. Secret redaction is best-effort. See [SECURITY.md](SECURITY.md).
 - **Teammates steer your agent.** Relay with people you would give push access to.
 - **Let it run your tests.** Unattended Claude Code agents can edit files but not run commands until you say which: `relay up --allow "npm test"`. They work in a fresh checkout of their own, so if your project needs its dependencies installed, add `--setup "npm ci"`.
-- **It is new.** Tested on small real tasks, 16-stage builds with live agents, and a suite of failure cases. Its work arrives on a branch, so review it like any other.
+- **It is new.** Tested with live agents on 16-stage builds and on real open source projects (click, jmespath, node-semver, schedule), and against a long list of failures. Its work arrives on a branch, so review it like any other.
 
 ## More
 
