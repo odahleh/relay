@@ -80,6 +80,8 @@ class Options:
     auth_cooldown: int = 900  # seconds to sit out when the agent cannot start on this machine
     on_event: str = ""  # shell command run for every event, with the event as JSON on stdin
     full: bool = False  # give unattended agents everything: subagents, web, skills, other MCP servers
+    max_turn: int = 2_000_000  # units after which my agent hands off, whatever turn size the relay was started with
+    setup: str = ""  # shell command that prepares a fresh working folder, such as "npm ci"
     named_only: bool = False  # do not join open relays; only take turns in relays that name me
 
 
@@ -205,6 +207,9 @@ def workdir(repo: Repo, branch: str) -> Path:
     tag = hashlib.sha1(str(repo.common).encode()).hexdigest()[:8]
     path = home / "work" / f"{repo.top.name}-{tag}" / safe_name(branch)
     git(repo.top, "worktree", "prune", check=False)
+    if (path / ".git").exists():  # set aside after my last turn, with whatever was installed in it
+        git(path, "switch", "-q", branch)
+        return path
     if repo.has_remote:
         git(repo.top, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,7 +217,30 @@ def workdir(repo: Repo, branch: str) -> Path:
         git(repo.top, "worktree", "add", "-q", path, branch)
     else:
         git(repo.top, "worktree", "add", "-q", "-b", branch, path, f"origin/{branch}")
+    if (path / ".gitmodules").exists():
+        git(path, "submodule", "update", "-q", "--init", "--recursive", check=False)
     return path
+
+
+def prepare(repo: Repo, wd: Path, opts: Options, log_path: Path) -> str:
+    """Run --setup in a folder relay made: it is a fresh checkout, without anything git ignores. Returns what went wrong."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a") as log:
+        log.write(f"\n=== {now_iso()} setup: {opts.setup}\n")
+        log.flush()
+        child = subprocess.Popen(
+            opts.setup, shell=True, cwd=str(wd), env={**os.environ, "RELAY_MAIN": str(repo.top)},
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            code = child.wait(timeout=1800)
+        except BaseException as e:
+            stop_group(child.pid)
+            child.wait()
+            if isinstance(e, subprocess.TimeoutExpired):
+                return "it ran for 30 minutes and was stopped"
+            raise
+    return f"exit code {code}" if code else ""
 
 
 def dedicated(wd: Path) -> bool:
@@ -226,7 +254,7 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k == "CLAUDE_CONFIG_DIR"}
     ours = {
         "RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me,
-        "RELAY_UNATTENDED": "1", "RELAY_EXPECT": expect, "RELAY_AGENT": opts.agent if opts.agent in AGENTS else "other",
+        "RELAY_UNATTENDED": "1", "RELAY_MAX_TURN": str(opts.max_turn), "RELAY_EXPECT": expect, "RELAY_AGENT": opts.agent if opts.agent in AGENTS else "other",
     }
     env.update(ours)
     custom = os.environ.get("RELAY_AGENT_CMD")
@@ -236,7 +264,7 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
     else:
         server = {"command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"], "env": ours}
     if not custom and opts.agent == "codex":
-        rollout = codex.find_rollout(wd, within=7 * 86400) if resume else None
+        rollout = next(iter(codex.rollouts(wd, within=7 * 86400)), None) if resume else None
         cmd = codex.command(wd, prompt, server, codex.thread_id(rollout) if rollout else "", opts.full, opts.agent_args)
     elif not custom and opts.agent not in AGENTS:
         cmd = custom_command(opts.agent, prompt)
@@ -465,6 +493,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             reason = my_turn(state, me, time.time(), opts.grace, opts.stale)
         if not reason:
             return 0
+        other = copy.copy(repo)
+        other.branch = branch
+        if other.is_default_branch():  # `start` never does this; only a hand-made log can ask for it
+            raise RelayError("a relay never works on the default branch")
         pid_path = repo.relay_dir / "listen" / (safe_name(branch) + ".pid")
         orphan = noted_process(pid_path)
         if orphan:  # an earlier listener was killed and left its agent working; a second one would fight it
@@ -488,10 +520,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
             emit("stashed", branch, f"stashed leftovers from an interrupted turn in {wd}")
         # The same situation as the last time I acted means the agent made no progress.
-        key = f"{state.get('stretch')}:{len(state.get('checkpoints', []))}:{status}:{state.get('driver')}:{replies}"
-        info["tries"] = info.get("tries", 0) + 1 if info.get("key") == key else 1
-        info["key"] = key
-        if info["tries"] > opts.max_stalls:
+        key = f"{len(state.get('checkpoints', []))}:{len(state.get('handoffs', []))}:{status}:{replies}"
+        if info.get("key") != key:
+            info.update(key=key, tries=0)
+        if info["tries"] >= opts.max_stalls:
             if info.get("failed") and status == "active" and not info.get("gave_up"):
                 # The agent did not get stuck, it broke, perhaps on a usage limit worded in a new way. Someone else's may work.
                 failed = set()
@@ -529,6 +561,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     repo.save_local(loc)
     log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
     emit("started", branch, f"{reason}: starting an agent as @{me} in {wd} (log: {log_path})", reason=reason, log=str(log_path))
+    if opts.setup and not resume and dedicated(wd):
+        wrong = prepare(repo, wd, opts, log_path)
+        if wrong:
+            emit("warning", branch, f"--setup failed ({wrong}); starting the agent anyway. See {log_path}")
     prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
     log_from = log_path.stat().st_size if log_path.exists() else 0
     code = launch(wd, prompt, info["session"], resume, opts, log_path, me, f"{state.get('driver') or ''}:{state.get('stretch', 0)}", pid_path)
@@ -538,7 +574,8 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         f.seek(log_from)
         output = f.read()
     loc = repo.local()
-    loc.setdefault("listen", {}).setdefault(branch, {})["failed"] = info["failed"] = code != 0
+    loc.setdefault("listen", {}).setdefault(branch, {}).update(failed=code != 0, tries=info.get("tries", 0) + 1)
+    info.update(loc["listen"][branch])
     repo.save_local(loc)
     if UNTRUSTED in output and not info.get("warned_trust"):
         emit(
@@ -577,9 +614,11 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     if dedicated(wd) and after.get("driver") != me:
         if git(wd, "status", "--porcelain", check=False).stdout.strip():
             emit("leftover", branch, f"the agent left uncommitted changes in {wd}. They are NOT on the branch; commit and push them by hand if they matter.", path=str(wd))
+        elif after.get("status", "active") == "done" or not after:
+            git(repo.top, "worktree", "remove", "--force", wd, check=False)
         else:
-            # Free the branch so the person can check it out themselves; the next run makes a new one.
-            git(repo.top, "worktree", "remove", wd, check=False)
+            # Free the branch so the person can check it out themselves, but keep the folder and what is installed in it.
+            git(wd, "switch", "-q", "--detach", check=False)
     who = f"@{after['driver']} driving" if after.get("driver") else f"next: @{after.get('next')}" if after.get("next") else "seat open"
     status_after = after.get("status", "active")
     last = (after.get("handoffs") or [{}])[-1]

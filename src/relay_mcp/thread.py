@@ -14,6 +14,8 @@ from shutil import which
 
 from .gitutil import RelayError, now_iso, run
 
+_can_push: dict[tuple[str, str], bool] = {}
+
 MARK = "<!-- relay -->"  # hidden marker on the agent's own posts
 
 
@@ -118,13 +120,24 @@ class GitHubThread:
             input=f"{body}\n\n{MARK}",
         )
 
+    def _trusted(self, comment: dict) -> bool:
+        """Whether GitHub says this person can push here. A matching name is not enough: a relay name can come from
+        `git config`, and then a stranger may own that name on GitHub."""
+        key = (self.repo.lower(), comment["author"].lower())
+        if key not in _can_push:
+            p = run(["gh", "api", f"repos/{self.repo}/collaborators/{comment['author']}/permission", "--jq", ".permission"], self.top, check=False)
+            if p.returncode != 0:
+                return comment.get("association") in ("OWNER", "MEMBER", "COLLABORATOR")
+            _can_push[key] = p.stdout.strip() in ("admin", "maintain", "write")
+        return _can_push[key]
+
     def unread(self, cursor, allowed: set[str]) -> tuple[list[dict], int, int]:
-        """New human comments from relay members. Returns (messages, cursor, ignored)."""
+        """New human comments from relay members who can push to the repository. Returns (messages, cursor, ignored)."""
         self._check_gh()
         p = run(
             [
                 "gh", "api", f"repos/{self.repo}/issues/{self.number}/comments?per_page=100", "--paginate",
-                "--jq", ".[] | {id, author: .user.login, body, ts: .created_at}",
+                "--jq", ".[] | {id, author: .user.login, body, ts: .created_at, association: .author_association}",
             ],
             self.top,
         )
@@ -141,7 +154,7 @@ class GitHubThread:
             top_id = max(top_id, c["id"])
             if MARK in (c.get("body") or ""):
                 continue
-            if (c.get("author") or "").lower() not in allowed_lower:
+            if (c.get("author") or "").lower() not in allowed_lower or not self._trusted(c):
                 ignored += 1  # on a public repo anyone can comment; only members steer
                 continue
             messages.append(c)
@@ -168,6 +181,12 @@ def flush_outbox(repo, branches: set[str] | None = None) -> list[str]:
     return errors
 
 
+def thread_repo(value: str) -> str:
+    """owner/name when the thread was given as a URL, else ""."""
+    m = re.search(r"github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/\d+", value or "")
+    return m.group(1) if m else ""
+
+
 def parse_thread_arg(value: str) -> tuple[str, int | None]:
     """'local' | 'new' | '12' | '#12' | an issue/PR URL -> (kind, number)."""
     v = (value or "local").strip().lower()
@@ -175,7 +194,7 @@ def parse_thread_arg(value: str) -> tuple[str, int | None]:
         return "local", None
     if v in ("new", "issue", "github"):
         return "new", None
-    m = re.search(r"(\d+)\s*$", v)
+    m = re.fullmatch(r"#?(\d+)", v) or re.search(r"github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/(\d+)", v)
     if m:
         return "attach", int(m.group(1))
     raise RelayError("thread must be 'local', 'new', or an existing issue / pull request number.")

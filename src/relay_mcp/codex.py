@@ -28,8 +28,8 @@ def _meta(path: Path) -> dict:
         return {}
 
 
-def find_rollout(repo_top: Path, within: int = 1800) -> Path | None:
-    """The most recently written session that works in this repository. Codex does not tell its tools which one it is."""
+def rollouts(repo_top: Path, within: int = 1800) -> list[Path]:
+    """Recent sessions that work in this repository, latest first. Codex does not tell its tools which one is calling."""
     now, recent = time.time(), []
     for p in (home() / "sessions").glob("*/*/*/rollout-*.jsonl"):
         try:
@@ -39,13 +39,14 @@ def find_rollout(repo_top: Path, within: int = 1800) -> Path | None:
         if now - mtime < within:
             recent.append((mtime, p))
     top = os.path.realpath(repo_top)
+    found = []
     for _, p in sorted(recent, reverse=True):
         cwd = _meta(p).get("cwd")
         if isinstance(cwd, str) and cwd:
             real = os.path.realpath(cwd)
             if real == top or real.startswith(top + os.sep):
-                return p
-    return None
+                found.append(p)
+    return found
 
 
 def thread_id(path: Path) -> str:

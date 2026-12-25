@@ -55,13 +55,13 @@ An earlier idea was to store references to commits and regenerate output from gi
 - The relay is parked on me and a teammate has replied: yes.
 - I am the driver, and the turn was started by this listener but the agent exited: continue it (same session).
 
-Then it runs `claude -p` in the branch's checkout (or a dedicated worktree under `~/.relay/work/`), with the relay MCP server attached and a fixed session id so the transcript can be found. Agent sessions it did not start are never touched. If the relay looks the same after two runs, the listener parks it for a human instead of burning tokens. If a run fails with a usage-limit message, the listener itself (no tokens) commits the work in progress and passes the turn to the next person who is not sitting out.
+Then it runs your agent in the branch's checkout (or a dedicated worktree under `~/.relay/work/`), with the relay MCP server attached and a fixed session id so the transcript can be found. Agent sessions it did not start are never touched. If the relay looks the same after two runs, the listener parks it for a human instead of burning tokens. If a run fails with a usage-limit message, the listener itself (no tokens) commits the work in progress and passes the turn to the next person who is not sitting out.
 
 An agent ends a turn with `end`, in one of three ways: `handoff` (pass it on), `finished` (done), `needs_human` (post a question and wait).
 
 ## Budget
 
-Usage comes from the transcript: every model call at or after the stretch started, including subagents, deduplicated by message id. It is collapsed into units (input ×1, cache write ×1.25, cache read ×0.1, output ×5). At 85% the agent is told to wrap up; at 100%, to hand off.
+Usage comes from the transcript: every model call at or after the stretch started, including subagents, deduplicated by message id. It is collapsed into units (input ×1, cache write ×1.25, cache read ×0.1, output ×5). At 100% of a turn the agent hands off; with a budget, it is also told to wrap up at 85%.
 
 ## Knowledge cache
 
@@ -73,7 +73,7 @@ An adapter has two methods, `post` and `unread`. GitHub uses the `gh` CLI agains
 
 ## Not built yet
 
-- Adapters for other harnesses (Codex, Cursor, Gemini CLI) and other threads (Slack, Linear).
+- Adapters for other harnesses (Cursor, Gemini CLI) and other threads (Slack, Linear).
 - Native session resume in the same harness, instead of a fresh session plus loaded context.
 - A shared provider-cache prefix for teams on one API organization.
 - Using the weekly usage percentage Claude Code exposes to the status line as a safety floor ("skip me below 30% left"). It is too coarse to schedule by: it did not move off 0% across a 1.2M-unit session.

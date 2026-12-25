@@ -147,7 +147,7 @@ def _find_relay(relay) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="relay", description="One agent, many budgets.")
+    parser = argparse.ArgumentParser(prog="relay", description="One coding task, shared by your whole team's agents.")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("mcp", help="run the MCP server over stdio (default)")
@@ -176,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
         ls.add_argument("--permission-mode", default="acceptEdits", help="Claude Code only: permission mode for unattended runs")
         ls.add_argument("--agent", metavar="AGENT", help="which agent takes your turns: claude, codex, or the command of any other, such as 'my-agent run' (default: Claude Code if you are signed in to it, else Codex)")
         ls.add_argument("--allow", action="append", default=[], metavar="CMD", help="Claude Code only: a shell command unattended agents may run, such as 'npm test' (repeatable)")
+        ls.add_argument("--setup", default="", metavar="CMD", help="shell command to run in the agent's own folder before each of your turns, such as 'npm ci'. It is a fresh checkout, without ignored files; yours is in $RELAY_MAIN")
+        ls.add_argument("--max-turn", type=int, default=2_000_000, metavar="UNITS", help="the most your agent spends on one turn, whatever turn size the relay has (default 2000000)")
         ls.add_argument("--agent-args", "--claude-args", default="", help="extra arguments passed to the agent, as one quoted string")
     # For agents without MCP: the same tools as shell commands.
     begin = sub.add_parser("start", help="(for agents) start a relay and drive it. People: use `relay up \"<goal>\"`")
@@ -214,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         opts = Options(
             args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.agent_args),
             stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only, full=args.full, agent=args.agent or "claude", allow=args.allow,
+            setup=args.setup, max_turn=args.max_turn,
         )
         try:
             if args.cmd == "up":

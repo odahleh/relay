@@ -6,7 +6,15 @@
 - Works with Codex (`relay up --agent codex`) and with any agent that has a shell (`relay up --agent "<command>"`), alongside Claude Code in the same relay.
 - `relay up "<goal>"` sets up and starts a relay in one command. `--allow "npm test"` lets unattended Claude Code agents run a command.
 
+- `--setup "npm ci"` prepares the agent's own folder, which is now kept between turns, and `--max-turn` limits what your agent spends on one turn. Submodules are checked out.
+
 From an outside review before the first public release.
+
+- On a GitHub thread, only people who can push to the repository steer the agent. Before, a stranger whose login matched a member's git name could.
+- Text an agent read, such as an issue comment, is marked line by line in the log, so it cannot pass for a section written by relay.
+- More kinds of secrets are redacted (Stripe, npm, GitLab, Hugging Face, SendGrid, `curl -u`, URLs without a user name), also in commit messages, findings and `relay pass` reasons.
+- The right session is logged after `/clear`, and with two Codex sessions open. When it is not clear which session is calling, none is logged.
+- Symbolic links and bad names in the shared log are refused, a relay never runs on the default branch, and a pickup that lost a race is no longer announced.
 
 - Only the session of the agent that is calling is ever logged. Before, an agent relay did not know could cause another recent session in the same folder to be logged.
 - Everything read from the shared log is checked first, so a bad `state.json` can no longer reach git options, file names or notifications, post to another repository, or stop other relays.

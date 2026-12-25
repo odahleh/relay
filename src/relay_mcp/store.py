@@ -10,7 +10,7 @@ Layout of the log branch::
     segments/0001-alice.jsonl   one file per stretch: the session trail, stubbed
     blobs/ab/abcdef….txt        bulky output, content-addressed, loaded on demand
     knowledge/<id>.json         cached findings, keyed to file hashes
-    thread.jsonl                messages, when no external thread is used
+    thread/<time>-<who>.json    messages, when no external thread is used
 """
 
 from __future__ import annotations
@@ -366,6 +366,12 @@ class Store:
         except ValueError as e:
             raise RelayError(f"This relay's log cannot be used: {str(e)[:200]}.") from e
 
+    def refuse_links(self) -> None:
+        """Relay never writes a symlink here. One that somebody pushed could point at any file on this machine."""
+        p = git(self.wt, "ls-files", "-s", check=False)
+        if any(line.startswith("120000") for line in p.stdout.splitlines()):
+            raise RelayError("This relay's log cannot be used: it contains a symbolic link, which relay never writes.")
+
     def save(self, state: dict) -> None:
         (self.wt / "state.json").write_text(json.dumps(state, indent=2) + "\n")
 
@@ -469,6 +475,8 @@ def render(stretch: int, ev: dict, preview: int = PREVIEW) -> str:
     if ev.get("blob"):
         head = text[:preview].replace("\n", " ⏎ ")
         return f"{ref} {kind} ({ev['chars']} chars, recall(id='{ev['blob']}')) {head}…"
+    # Continuation lines are marked, so that text an agent merely read cannot pass for a section of relay's own.
+    text = text.replace("\n", "\n| ")
     if kind == "tool_result":
         return f"{ref} tool_result {text}"
     return f"{ref} {kind}: {text}"

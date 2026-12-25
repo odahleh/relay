@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from .gitutil import parse_ts
 WEIGHTS = {"input": 1.0, "cache_write": 1.25, "cache_read": 0.1, "output": 5.0}
 
 
+RELAY_COMMAND = re.compile(r"\brelay\S*\s+(?:start|pickup|checkpoint|end|recall)\b")
+
+
 def config_dir() -> Path:
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 
@@ -34,39 +38,67 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
     if explicit:
         return Path(explicit) if os.path.exists(explicit) else None
     if os.environ.get("RELAY_AGENT") == "codex":  # set where relay's tools are registered with Codex
-        return codex.find_rollout(repo_top)
+        return the_caller(codex.rollouts(repo_top))
     if os.environ.get("RELAY_AGENT") != "claude" and not os.environ.get("CLAUDECODE") and not os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return None  # not an agent whose sessions relay can read; whatever is lying around is someone else's
     projects = config_dir() / "projects"
     sid = os.environ.get("RELAY_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if sid:
-        hits = list(projects.glob(f"*/{sid}.jsonl"))
-        if hits:
-            return max(hits, key=lambda p: p.stat().st_mtime)
+    hits = list(projects.glob(f"*/{sid}.jsonl")) if sid else []
+    if hits:
+        known = max(hits, key=lambda p: p.stat().st_mtime)
+        if os.environ.get("RELAY_UNATTENDED"):
+            return known
+        # /clear starts a new session, but relay's tools keep running with the id of the old one.
+        later = [p for p in known.parent.glob("*.jsonl") if p != known and p.stat().st_mtime >= known.stat().st_mtime]
+        newest = max(later, key=last_relay_call, default=None)
+        return newest if newest and last_relay_call(newest) > last_relay_call(known) else known
     now = time.time()
     if hinted and os.path.exists(hinted) and now - os.path.getmtime(hinted) < 1800:
         return Path(hinted)
-    # Fallback: the most recently written transcript that was working in this repo.
+    # Fallback: a recent transcript that was working in this repo.
     tops = {json.dumps(str(t), ensure_ascii=False)[1:-1] for t in (repo_top, os.path.realpath(repo_top))}
     needles = [f'"cwd":"{t}{end}' for t in tops for end in ('"', "/", "\\\\")]  # not /x/app-two when asked for /x/app
     recent = []
     for p in projects.glob("*/*.jsonl"):
         try:
-            mtime = p.stat().st_mtime
+            if now - p.stat().st_mtime < 1800 and any(n in _tail(p) for n in needles):
+                recent.append(p)
         except OSError:
             continue
-        if now - mtime < 1800:
-            recent.append((mtime, p))
-    for _, p in sorted(recent, reverse=True):
+    return the_caller(recent)
+
+
+def _tail(path: Path) -> str:
+    with path.open("rb") as f:
+        f.seek(max(0, path.stat().st_size - 200_000))
+        return f.read().decode("utf-8", "replace")
+
+
+def last_relay_call(path: Path) -> float:
+    """When this session last called relay, 0 if it did not. Agents write a call down before they make it."""
+    try:
+        lines = _tail(path).splitlines()
+    except OSError:
+        return 0
+    for raw in reversed(lines):
+        if "relay" not in raw:
+            continue
         try:
-            with p.open("rb") as f:
-                f.seek(max(0, p.stat().st_size - 200_000))
-                tail = f.read().decode("utf-8", "replace")
-        except OSError:
-            continue
-        if any(n in tail for n in needles):
-            return p
-    return None
+            events = normalize(json.loads(raw))
+        except (ValueError, AttributeError):
+            continue  # the first line of the tail is usually cut
+        for ev in events:
+            if ev["kind"] == "tool_use" and ("relay" in ev["tool"] or RELAY_COMMAND.search(json.dumps(ev["input"]))):
+                return parse_ts(ev["ts"]).timestamp()
+    return 0
+
+
+def the_caller(sessions: list[Path]) -> Path | None:
+    """Of several sessions open in this repository, the one calling relay now. None rather than a guess: it gets shared."""
+    if len(sessions) < 2:
+        return sessions[0] if sessions else None
+    latest = max(sessions, key=last_relay_call)
+    return latest if last_relay_call(latest) else None
 
 
 def related_paths(path: Path) -> list[Path]:
