@@ -27,7 +27,7 @@ def calls(monkeypatch):
 
     for module in (listen, store):
         monkeypatch.setattr(module, "git", counting(gitutil.git))
-        monkeypatch.setattr(module, "git_alone", counting(gitutil.git_alone))
+    monkeypatch.setattr(store, "git_log", counting(gitutil.git_log))
     return seen
 
 

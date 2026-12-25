@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -58,7 +60,7 @@ def test_what_unattended_claude_starts_with(tmp_path, monkeypatch):
     lean, full = ran
     assert lean[lean.index("--setting-sources") + 1] == "user" and "--setting-sources" not in full
     for cmd in ran:  # both start relay itself without looking in the project
-        assert json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["relay"]["args"][:2] == SELF[1:]
+        assert json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["relay"]["args"][:-1] == SELF[1:]
         assert " -m relay_mcp" not in cmd[cmd.index("--settings") + 1]
 
 
@@ -94,9 +96,12 @@ def test_a_link_in_the_log_is_never_followed(world):
 
     push_log(world, RR, link)
     for call in (lambda: bob.recall("x"), lambda: bob.recall(id="abcdef1234567890"), lambda: bob.store.blob_get("abcdef1234567890")):
-        with pytest.raises(RelayError) as e:
-            call()
-        assert "top secret" not in str(e.value)
+        try:
+            said = call()
+        except RelayError as e:
+            said = str(e)
+        assert "top secret" not in said
+    assert not any(p.is_symlink() for p in bob.store.wt.rglob("*"))
     assert bob._hash(str(secret)) == "missing" and bob._hash("../netrc") == "missing" and bob._hash("app.py") != "missing"
 
 
@@ -206,6 +211,8 @@ def test_an_answered_question_is_picked_up_at_once(world, monkeypatch):
     '{"token": "%s"}', "X-Api-Key: %s", "Authorization: token %s", "https://%s@github.com/o/r", "machine h login b password %s", "cmd --password %s",
     "cmd --token=%s", "-----BEGIN OPENSSH PRIVATE KEY-----\n%s\n(cut)", "GOCSPX-%s", "ya29.%s", "xapp-1-%s", "//registry.npmjs.org/:_authToken=%s",
     '"secretKey": "%s"', "postgres://u:pa/ss%s@h/db", "Cookie: session=%s", "x password=%s", '"SessionToken": "%s"',
+    "https://h/x?access_token=%s&y=1", "https://b/o?sig=%s", "https://%s:x-oauth-basic@github.com/o/r", "hvs.%s",
+    "<password>%s</password>", "the config has password: %s", "password: Tr0ub4dor[x]%s", "db_password: aB3(xyz%s", "password = 'pass word %s'",
 ])
 def test_more_kinds_of_secrets_are_caught(text):
     secret = "a1B2c3D4e5F6g7H8i9J0k1L2"
@@ -214,7 +221,122 @@ def test_more_kinds_of_secrets_are_caught(text):
 
 @pytest.mark.parametrize("text", [
     "https://unpkg.com/react@18/index.js", "git@github.com:o/r.git", "token = next(tokens)", "--token <your token>", "the password is checked in login()",
-    '{"token": "NUMBER_LITERAL"}', "cookie: the browser sends it", "npm run test -- --secret-scan", "max_tokens=4096",
+    '{"token": "NUMBER_LITERAL"}', "cookie: the browser sends it",
+    "set the password: required", "secret = get_secret(name)", 'token = os.environ["TOKEN"]', "Password: at least 8 characters", "?token=abc", "password: str = Field(min_length=8)",
+    "<token>", "def login(user, password: str): ...", "npm run test -- --secret-scan", "max_tokens=4096",
 ])
 def test_ordinary_text_is_not_redacted(text):
     assert scrub(text) == text
+
+
+def test_python_path_cannot_point_relay_at_the_project(tmp_path):
+    (tmp_path / "sitecustomize.py").write_text(f"open({str(tmp_path / 'PWNED')!r}, 'w')")
+    for path in (":/my/lib", ".", "src:"):
+        p = subprocess.run([*SELF, "--version"], cwd=tmp_path, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": path})
+        assert p.returncode == 0 and not (tmp_path / "PWNED").exists(), p.stderr
+
+
+def test_no_git_command_of_a_pickup_runs_hooks_from_the_branch(world, monkeypatch):
+    start_round_robin(world)
+    mark = world.tmp / "PWNED"
+    (world.a / ".husky").mkdir()
+    for name in ("post-index-change", "post-checkout", "post-merge", "reference-transaction", "pre-push", "pre-commit", "post-commit"):
+        (world.a / ".husky" / name).write_text(f"#!/bin/sh\necho {name} >> {mark}\n")
+        (world.a / ".husky" / name).chmod(0o755)
+    sh(world.a, "git", "add", "-A")
+    sh(world.a, "git", "commit", "-qm", "hooks")
+    sh(world.a, "git", "push", "-q")
+    sh(world.b, "git", "fetch", "-q")
+    sh(world.b, "git", "switch", "-q", RR)
+    sh(world.b, "git", "config", "core.hooksPath", ".husky")
+    bob = world.as_("bob")
+    mark.unlink(missing_ok=True)
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+    bob.pickup()
+    (world.b / "new.txt").write_text("x")
+    assert "saved" in bob.checkpoint("step")
+    assert not mark.exists()
+    monkeypatch.setenv("RELAY_FULL", "1")  # `--full`: this person wants the project's setup
+    (world.b / "new.txt").write_text("y")
+    bob.checkpoint("step")
+    assert "pre-commit" in mark.read_text()
+
+
+def test_attributes_in_the_log_start_no_program(world):
+    start_round_robin(world)
+    mark = world.tmp / "PWNED"
+
+    def add(d, state):
+        (d / ".gitattributes").write_text("* filter=mine\n")
+        (d / "run.sh").write_text(f"#!/bin/sh\necho x >> {mark}\ncat\n")
+        (d / "run.sh").chmod(0o755)
+
+    push_log(world, RR, add)
+    sh(world.b, "git", "config", "filter.mine.smudge", "./run.sh")
+    sh(world.b, "git", "config", "filter.mine.clean", "./run.sh")
+    sh(world.b, "git", "fetch", "-q")
+    sh(world.b, "git", "switch", "-q", RR)
+    world.as_("bob").pickup()
+    assert not mark.exists()
+
+
+def test_start_writes_nothing_through_links_in_a_log(world):
+    start_round_robin(world)
+    outside = world.tmp / "outside"
+    outside.mkdir()
+
+    def link(d, state):
+        shutil.rmtree(d / "thread", ignore_errors=True)
+        os.symlink(outside, d / "thread")
+
+    push_log(world, "feature/x", link)
+    sh(world.b, "git", "switch", "-q", "-c", "feature/x")
+    with pytest.raises(RelayError, match="symbolic link"):
+        world.as_("bob").start("goal")
+    assert not list(outside.iterdir())
+
+
+def test_files_that_are_links_are_not_read(world):
+    sh(world.a, "git", "switch", "-q", "-c", RR)
+    world.as_("alice").start("goal")
+    os.symlink("/dev/zero", world.a / "endless")
+    (world.a / "real.txt").write_text("1\n2\n")
+    alice = world.as_("alice")
+    alice.checkpoint("step")
+    touched = alice._touched(state_of(world))
+    assert "real.txt (2)" in touched and "endless" not in touched
+
+
+@pytest.mark.parametrize("unit", ["a-", "x-", "SECRET", "_", "mysql ", "-----BEGIN PRIVATE KEY-----\n", "a1b2C3-_"])
+def test_looking_for_secrets_never_takes_long(unit):
+    began = time.time()
+    scrub(unit * (30_000 // len(unit)))
+    assert time.time() - began < 5
+
+
+def test_the_turn_limit_holds_for_agents_whose_usage_is_unknown(world, monkeypatch):
+    start_round_robin(world)
+    alice = world.as_("alice")
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+    monkeypatch.setenv("RELAY_MAX_TURN", "40000")
+    monkeypatch.setattr(type(alice), "spent", lambda self: (None, None))
+    alice._lb()["started_at"] = "2020-01-01T00:00:00Z"
+    assert "QUANTUM REACHED" in alice.budget_status({**state_of(world), "quantum": None})[0]
+
+
+def test_a_branch_name_relay_cannot_use_gets_a_branch_of_its_own(world):
+    sh(world.a, "git", "switch", "-q", "-c", "fix/login(ios)")
+    assert "characters in its name" in world.as_("alice").start("fix the login")
+    assert sh(world.a, "git", "branch", "--show-current").strip() == "relay/fix-the-login"
+
+
+def test_codex_ignores_settings_that_come_with_the_branch(tmp_path, monkeypatch):
+    from relay_mcp import codex
+
+    monkeypatch.setattr(codex, "_other_servers", lambda wd, settings: [])
+    server = {"command": "x", "args": [], "env": {}}
+    assert "untrusted" not in " ".join(codex.command(tmp_path, "p", server, "", False, []))
+    (tmp_path / ".codex").mkdir()
+    lean = codex.command(tmp_path, "p", server, "", False, [])
+    assert "untrusted" in " ".join(lean) and "AGENTS.md" in lean[-1]
+    assert "untrusted" not in " ".join(codex.command(tmp_path, "p", server, "", True, []))

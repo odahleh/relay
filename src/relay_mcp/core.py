@@ -7,12 +7,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .gitutil import RelayError, git, locked, now_iso, parse_ts, relay_cmd
-from .store import NAME, _shared, own_case, render, Repo, safe_name, Store
+from .gitutil import RelayError, git, git_with_hooks, locked, now_iso, parse_ts, relay_cmd
+from .store import BRANCH, NAME, _shared, own_case, render, Repo, safe_name, Store
 from .thread import GitHubThread, LocalThread, flush_outbox, parse_thread_arg, thread_repo
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
 
@@ -36,9 +37,10 @@ DEFAULT_QUANTUM = 400_000  # a turn's size when nobody chose one: a few steps of
 
 def clean(text: str | None, limit: int) -> str:
     """What people and agents type goes to a shared remote: redact secrets and bound the size."""
-    text = _shared((text or "").strip())
-    if len(text) > limit:
-        text = text[:limit] + f"… [cut: {len(text)} characters, limit {limit}]"
+    text = (text or "").strip()
+    size, text = len(text), _shared(text[:4 * limit])  # looking for secrets in megabytes takes long, and they are cut anyway
+    if len(text) > limit or size > 4 * limit:
+        text = text[:limit] + f"… [cut: {size} characters, limit {limit}]"
     return text
 
 
@@ -154,7 +156,7 @@ class Relay:
     def budget_status(self, state: dict) -> tuple[str, float | None]:
         """A line for the agent, and how far through the turn / budget I am (if known)."""
         spent, usage = self.spent()
-        if spent is None and state.get("quantum") and os.environ.get("RELAY_UNATTENDED") and self._lb().get("started_at"):
+        if spent is None and self._quantum(state) and os.environ.get("RELAY_UNATTENDED") and self._lb().get("started_at"):
             # No usage to read from this agent, so the turn is measured by the clock instead.
             minutes = (time.time() - parse_ts(self._lb()["started_at"]).timestamp()) / 60
             allowed = self._quantum(state) / UNITS_PER_MINUTE
@@ -429,7 +431,7 @@ class Relay:
             raise RelayError(f"That thread is in {thread_repo(thread)}. Relay only posts in the repository it runs in.")
         others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
         self._check_names(others)
-        made_branch = None
+        made_branch, began_on = None, r.branch
         dirty = [x[3:] for x in git(r.top, "status", "--porcelain").stdout.splitlines()]
         old = self._existing()
         if old and old.get("status") != "done":
@@ -437,7 +439,8 @@ class Relay:
                 f"A relay is already running on `{r.branch}`: {_short(old.get('goal', ''), 80)}. "
                 f"`{relay_cmd()} up` takes turns in it. To start another one, switch to a different branch first."
             )
-        if old or r.is_shared_branch():
+        odd = not BRANCH.fullmatch(r.branch)
+        if old or odd or r.is_shared_branch():
             # A relay commits checkpoints to its branch, so it never runs on the default one: make a branch for it.
             slug = re.sub(r"[^a-z0-9]+", "-", goal.lower()).strip("-")[:40].strip("-") or "task"
             heads = git(r.top, "ls-remote", "--heads", "origin", check=False).stdout.split() if r.has_remote else []
@@ -492,10 +495,10 @@ class Relay:
         self.store.save(state)
         self._commit(f"relay: start by {self.me}", warnings)
         if r.has_remote:  # so teammates can check the branch out before the first checkpoint
-            git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
+            git_with_hooks(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
         out = [
             f"Relay started on `{r.branch}`. You (@{self.me}) are driving, stretch 1.",
-            *([f"The new branch `{made_branch}` was created for this relay, because " + ("the relay on this branch is finished." if old else "you were on the default branch.")] if made_branch else []),
+            *([f"The new branch `{made_branch}` was created for this relay, because " + ("the relay on this branch is finished." if old else f"`{began_on}` has characters in its name that relay does not accept." if odd else f"a relay does not commit to `{began_on}`.")] if made_branch else []),
             *(
                 [f"Round robin: each turn is {fmt(quantum_units)} units, order " + " → ".join("@" + x for x in rotation) + "."]
                 if quantum_units and not is_open else []
@@ -528,6 +531,7 @@ class Relay:
         if self.store.withdrawn():
             self.store.retire()
             return None
+        self.store.refuse_links()
         return self.store.load()
 
     def pickup(self, budget_units=None, force=False, trail_tokens=None) -> str:
@@ -631,8 +635,12 @@ class Relay:
         names = [n for n in p.stdout.split("\0") if n] if p.returncode == 0 else []
         rows = []
         for n in names[:40]:
+            path = self.repo.top / n
             try:
-                data = (self.repo.top / n).read_bytes()
+                about = path.lstat()
+                if not stat.S_ISREG(about.st_mode):  # a link could lead anywhere, also to something that never ends
+                    continue
+                data = path.read_bytes() if about.st_size < 5_000_000 else b"\0"
             except OSError:
                 continue
             size = "binary" if b"\0" in data[:8000] else data.count(b"\n")
@@ -728,7 +736,7 @@ class Relay:
             message = f"{subject}\n\nRelay-Checkpoint: {len(state['checkpoints']) + 1}"
             for _ in range(2):  # a formatting hook rewrites files and rejects the commit; the second try takes its fixes
                 git(r.top, "add", "-A")
-                p = git(r.top, "commit", "-q", "-m", message, check=False)
+                p = git_with_hooks(r.top, "commit", "-q", "-m", message, check=False)
                 if p.returncode == 0 or not r.dirty():
                     break
             committed = not r.dirty()
@@ -740,13 +748,13 @@ class Relay:
         code_sha = r.head()
         pushed = None
         if r.has_remote:
-            p = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
+            p = git_with_hooks(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
             pushed = p.returncode == 0
             why = p.stderr
             behind = re.search(r"non-fast-forward|fetch first|cannot lock ref", why)
             if behind:  # someone pushed to the branch behind the relay's back
                 if git(r.top, "pull", "-q", "--rebase", "--autostash", "origin", r.branch, check=False).returncode == 0:
-                    pushed = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False).returncode == 0
+                    pushed = git_with_hooks(r.top, "push", "-q", "-u", "origin", r.branch, check=False).returncode == 0
                     code_sha = r.head()
                 else:
                     git(r.top, "rebase", "--abort", check=False)
@@ -792,7 +800,7 @@ class Relay:
                 self.knowledge_put(str(f["question"]), str(f["finding"]), list(f.get("files") or []), loaded=True)
             else:
                 warnings.append("A finding was skipped: each needs `question`, `finding` and `files`.")
-        if notes and commit_code and state.get("quantum") and os.environ.get("RELAY_UNATTENDED") and not warnings:
+        if notes and commit_code and self._quantum(state) and os.environ.get("RELAY_UNATTENDED") and not warnings:
             # The turn is used up and the notes are here: hand off now rather than pay for another call to say so.
             spent, usage = self.spent()
             nxt = self._next_in_rotation(state)

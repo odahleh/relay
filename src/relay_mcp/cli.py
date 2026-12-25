@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .gitutil import RelayError, git, git_alone, plain, relay_cmd
+from .gitutil import RelayError, git, plain, relay_cmd
 
 
 def _measure(path: str | None) -> str:
@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             wd = workdir(relay.repo, relay.repo.branch)
             print(plain(Relay(str(wd), resolve=False).pass_turn(args.reason, alone=True)))
             if dedicated(wd):  # leave the branch free to be checked out
-                git_alone(wd, "switch", "-q", "--detach", check=False)
+                git(wd, "switch", "-q", "--detach", check=False)
         else:
             print(plain(relay.status() if args.cmd == "status" else relay.say(args.message)))
         return 0

@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 class RelayError(Exception):
@@ -25,13 +26,10 @@ def relay_cmd() -> str:
 
 
 # How relay starts itself in a folder whose files other people wrote. `python -m relay_mcp.cli` would look for
-# `relay_mcp` (and `json`, and everything else) in that folder first, and run what it finds.
-_ENTRY = (
-    "import sys, os; here, own = os.path.realpath('.') + os.sep, os.path.realpath(sys.prefix) + os.sep; "
-    "sys.path[:] = [p for p in sys.path if p and not ((os.path.realpath(p) + os.sep).startswith(here) and not (os.path.realpath(p) + os.sep).startswith(own))]; "
-    "from relay_mcp.cli import main; sys.exit(main())"
-)
-SELF = [sys.executable, "-c", _ENTRY]
+# `relay_mcp` (and `json`, and everything else) in that folder first, and run what it finds. -I makes Python ignore
+# the folder and PYTHONPATH, where an empty entry means "this folder". Relay is then found where this copy of it is.
+_HOME = str(Path(__file__).resolve().parent.parent)
+SELF = [sys.executable, "-I", "-c", f"import sys; sys.path.append({_HOME!r}); from relay_mcp.cli import main; sys.exit(main())"]
 
 
 def plain(text: str) -> str:
@@ -40,28 +38,53 @@ def plain(text: str) -> str:
     return re.sub("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", text)
 
 
-def run(args, cwd, check=True, input=None):
+def run(args, cwd, check=True, input=None, env=None):
     try:
         p = subprocess.run(
             [str(a) for a in args], cwd=str(cwd), input=input, capture_output=True, text=True, errors="replace",
-            env={**os.environ, "LANGUAGE": "en"},  # relay reads what git says, so git must say it in English
+            env={**os.environ, "LANGUAGE": "en", **(env or {})},  # relay reads what git says, so git must say it in English
         )
     except FileNotFoundError:
         raise RelayError(f"`{args[0]}` is not installed or not on PATH.")
     if check and p.returncode != 0:
-        shown = " ".join(str(a) for a in args if not str(a).startswith("core.hooksPath=") and a != "-c")[:80]
+        shown = " ".join(str(a) for a in args if not str(a).startswith("core.") and a != "-c")[:80]
         raise RelayError(f"`{shown}` failed: {(p.stderr or p.stdout).strip()[:600]}")
     return p
 
 
+_OWN_WORK = ["-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]
+
+
 def git(cwd, *args, check=True, input=None):
-    return run(["git", *args], cwd, check=check, input=input)
-
-
-def git_alone(cwd, *args, check=True, input=None):
     """git without the repository's hooks, for what relay does by itself. With a relative core.hooksPath (husky sets
-    one) git takes the hooks from the branch it is checking out, and anyone who can push could have put them there."""
-    return run(["git", "-c", f"core.hooksPath={os.devnull}", *args], cwd, check=check, input=input)
+    one) git takes the hooks from the branch that is checked out, and anyone who can push could have put them there."""
+    return run(["git", *_OWN_WORK, *args], cwd, check=check, input=input)
+
+
+_no_attributes: dict[str, str] = {}
+
+
+def git_log(cwd, *args, check=True, input=None):
+    """git for the folder that holds the shared log. Everything in there was written by relay, or by somebody who
+    pretends to be: no symbolic links, and no .gitattributes that name a filter or a merge driver to run."""
+    if "tree" not in _no_attributes:
+        _no_attributes["tree"] = run(["git", "hash-object", "-t", "tree", "--stdin"], cwd, check=False, input="").stdout.strip()
+    env = {"GIT_ATTR_SOURCE": _no_attributes["tree"]} if _no_attributes["tree"] else None
+    return run(["git", *_OWN_WORK, "-c", "core.symlinks=false", "-c", f"core.attributesFile={os.devnull}", *args], cwd, check=check, input=input, env=env)
+
+
+def git_with_hooks(cwd, *args, check=True):
+    """git for committing and pushing the person's code, where their own hooks have a say. In an unattended turn, hooks
+    that would come out of the branch itself do not: whoever can push to it could have changed them."""
+    if os.environ.get("RELAY_UNATTENDED") and not os.environ.get("RELAY_FULL"):
+        path = git_config(cwd, "core.hooksPath")
+        if path and not os.path.isabs(os.path.expanduser(path)):
+            return git(cwd, *args, check=check)
+    return run(["git", *args], cwd, check=check)
+
+
+def git_config(cwd, key: str) -> str:
+    return run(["git", "config", "--get", key], cwd, check=False).stdout.strip()
 
 
 _locks: dict[str, list] = {}  # path -> [open file, how many times this process holds it]

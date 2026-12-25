@@ -12,7 +12,7 @@
 
 <p>
   <a href="https://github.com/odahleh/relay/actions/workflows/test.yml"><img src="https://github.com/odahleh/relay/actions/workflows/test.yml/badge.svg" alt="tests"></a>
-  <img src="https://img.shields.io/badge/release-v0.2-ffb224?style=flat-square" alt="v0.2">
+  <img src="https://img.shields.io/badge/release-v0.3-ffb224?style=flat-square" alt="v0.3">
   <img src="https://img.shields.io/badge/python-3.10+-37d5ff?style=flat-square" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/MCP-server-ff5c9d?style=flat-square" alt="MCP server">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6e7781?style=flat-square" alt="MIT license"></a>

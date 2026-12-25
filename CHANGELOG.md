@@ -1,8 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-26)
 
 - When a relay needs a human, everyone running `relay up` sees the question and gets a desktop notification, and can type the answer in that same terminal. Before, only the person whose agent asked saw it, and answering took a second terminal.
+- Turns cost less. Unattended Claude Code turns use the five-minute prompt cache instead of the one-hour one that subscriptions get, because an agent working alone hardly ever pauses that long. Priced over 738 recorded calls that saves 11%; three full relays with it averaged 892k units, against 1,119k for the six before. Set `ENABLE_PROMPT_CACHING_1H=1` to keep the long one.
+
+**Security.** A second review tried to break the fixes in 0.2.1. What it found is fixed, and each attack is a test.
+
+- Hooks that are part of the project (husky) could still run through a few of relay's git commands. Relay now runs them only with `--full`. Hooks in your clone's own `.git/hooks` still run when it commits and pushes your code.
+- Codex started programs named in a branch's `.codex/config.toml` if you had trusted your clone.
+- A `PYTHONPATH` with an empty entry let a branch's Python files load into relay.
+- Starting a relay on a branch with a prepared log could write files outside the repository.
+- A message or file made for it could keep relay busy for minutes. Looking for secrets is now fast on any text, and catches more forms of passwords and tokens.
+- `--max-turn` also holds for agents whose usage relay cannot read.
+- More branch names count as an environment (`prod-eu`, `staging-2`, `env/…`).
+
+**Fixed**
+
+- On a branch name with characters such as `(` or `,`, starting a relay failed with a misleading error. It now makes a branch of its own.
 
 ## 0.2.1 (2026-12-26)
 
