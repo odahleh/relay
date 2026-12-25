@@ -105,3 +105,35 @@ def test_up_says_how_to_let_the_agent_run_this_projects_tests(world, tools):
     (world.b / "package-lock.json").write_text("{}")
     assert project_commands(world.b) == ("npm ci", "npm test")
     assert '--setup "npm ci" --allow "npm test"' in run_setup()[1]
+
+
+def test_every_option_reaches_the_listener_as_given(world, tools, monkeypatch):
+    from relay_mcp import cli
+
+    got = []
+    monkeypatch.setattr(listen, "listen", lambda opts, **kw: got.append(opts) or 0)
+    words = "--interval 1 --grace 2 --stale 3 --cooldown 4 --timeout 5 --max-turn 6 --on-event e --permission-mode p --agent claude --allow a --allow b --setup s --full --named-only --agent-args"
+    assert cli.main(["listen", *words.split(), "--model x"]) == 0
+    assert got[0] == Options(
+        interval=1, grace=2, stale=3, cooldown=4, timeout=5, max_turn=6, on_event="e", permission_mode="p", agent="claude",
+        allow=["a", "b"], setup="s", full=True, named_only=True, agent_args=["--model", "x"],
+    )
+    assert cli.main(["listen"]) == 0 and got[1] == Options()
+
+
+def test_the_whole_path_from_the_command_line_to_a_finished_relay(world, tools, monkeypatch, capsys):
+    """Nothing replaced but the agent itself: `relay up "<goal>"` in a terminal, with a stand-in `claude`."""
+    import sys
+
+    from relay_mcp import cli
+
+    tools.make("claude", f'''case "$*" in
+"auth status") echo '{{"loggedIn": true}}';;
+"mcp get relay") exit 0;;
+-p*) {sys.executable} -m relay_mcp.cli pickup && echo "x = 1" > made.py && {sys.executable} -m relay_mcp.cli end finished --notes "made it";;
+esac''')
+    monkeypatch.chdir(world.a)
+    assert cli.main(["up", "make", "it", "--once"]) == 0
+    out = capsys.readouterr().out
+    assert "the relay is finished" in out and "made it" in out, out
+    assert "x = 1" in sh(world.remote, "git", "show", "relay/make-it:made.py")
