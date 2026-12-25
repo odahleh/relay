@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .gitutil import RelayError, git, now_iso, parse_ts
+from .gitutil import RelayError, git, now_iso, parse_ts, relay_cmd
 from .store import NAME, _shared, own_case, render, Repo, safe_name, Store
 from .thread import GitHubThread, LocalThread, flush_outbox, parse_thread_arg, thread_repo
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
@@ -312,7 +312,18 @@ class Relay:
             )
 
     def _load(self) -> dict:
-        self.store.ensure(create=False)
+        try:
+            self.store.ensure(create=False)
+        except RelayError as e:
+            if self.repo.branch and self.repo.has_remote:
+                rows = git(self.repo.top, "ls-remote", "--heads", "origin", "relay-log/*", check=False).stdout.split("\n")
+                names = [r.split("refs/heads/relay-log/", 1)[1] for r in rows if "refs/heads/relay-log/" in r]
+                if names:
+                    raise RelayError(
+                        f"No relay on `{self.repo.branch}`. Relays in this repository are on: " + ", ".join(f"`{n}`" for n in names[:10])
+                        + ". Run `git fetch` and `git switch` to that branch first."
+                    ) from None
+            raise e
         self.store.sync()
         self.store.refuse_links()
         state = self.store.load()
@@ -362,18 +373,27 @@ class Relay:
         others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
         self._check_names(others)
         made_branch = None
-        if r.is_default_branch():
+        dirty = [x[3:] for x in git(r.top, "status", "--porcelain").stdout.splitlines()]
+        old = self._existing()
+        if old and old.get("status") != "done":
+            raise RelayError(
+                f"A relay is already running on `{r.branch}`: {_short(old.get('goal', ''), 80)}. "
+                f"`{relay_cmd()} up` takes turns in it. To start another one, switch to a different branch first."
+            )
+        if old or r.is_default_branch():
             # A relay commits checkpoints to its branch, so it never runs on the default one: make a branch for it.
             slug = re.sub(r"[^a-z0-9]+", "-", goal.lower()).strip("-")[:40].strip("-") or "task"
-            made_branch = f"relay/{slug}"
-            n = 1
             heads = git(r.top, "ls-remote", "--heads", "origin", check=False).stdout.split() if r.has_remote else []
+            taken = "refs/heads/relay" in heads or git(r.top, "show-ref", "--verify", "-q", "refs/heads/relay", check=False).returncode == 0
+            prefix = "relay-task" if taken else "relay"  # git cannot have both a branch `relay` and a branch `relay/x`
+            made_branch = f"{prefix}/{slug}"
+            n = 1
             while (
                 git(r.top, "rev-parse", "-q", "--verify", f"refs/heads/{made_branch}", check=False).returncode == 0
                 or f"refs/heads/{made_branch}" in heads or f"refs/heads/relay-log/{made_branch}" in heads
             ):
                 n += 1
-                made_branch = f"relay/{slug}-{n}"
+                made_branch = f"{prefix}/{slug}-{n}"
             git(r.top, "switch", "-q", "-c", made_branch)
             self._open(str(r.top))
             r = self.repo
@@ -381,8 +401,6 @@ class Relay:
             quantum_units = DEFAULT_QUANTUM
         self.store.ensure(create=True)
         self.store.sync()
-        if self.store.load():
-            raise RelayError("A relay already exists on this branch. Call `pickup` to join it.")
         rotation = [self.me, *dict.fromkeys(others)]
         is_open = not others  # nobody named: whoever runs `relay up` in this repository joins the rotation
         members = sorted(rotation)
@@ -419,7 +437,7 @@ class Relay:
             git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
         out = [
             f"Relay started on `{r.branch}`. You (@{self.me}) are driving, stretch 1.",
-            *([f"You were on the default branch, so the new branch `{made_branch}` was created for this relay."] if made_branch else []),
+            *([f"The new branch `{made_branch}` was created for this relay, because " + ("the relay on this branch is finished." if old else "you were on the default branch.")] if made_branch else []),
             *(
                 [f"Round robin: each turn is {fmt(quantum_units)} units, order " + " → ".join("@" + x for x in rotation) + "."]
                 if quantum_units and not is_open else []
@@ -430,11 +448,25 @@ class Relay:
             ),
             f"Thread: {self._thread(state).describe()}",
             self.budget_status(state)[0],
+            *(
+                [f"There were already uncommitted changes here: {', '.join(dirty[:8])}{f' and {len(dirty) - 8} more' if len(dirty) > 8 else ''}. "
+                 "The first checkpoint commits and pushes them. If they have nothing to do with the goal, ask your user before you checkpoint."]
+                if dirty else []
+            ),
             *(["The goal was too long and was cut. Put the full text in a file in the repository and tell your user."] if "… [cut: " in goal else []),
             "Now: work on the goal. Call `checkpoint` after each meaningful step; "
             "call end(outcome='handoff') when the budget runs low or at a natural stopping point.",
         ]
         return "\n".join(out + [f"Warning: {w}" for w in warnings])
+
+    def _existing(self) -> dict | None:
+        """The relay already on this branch, if there is one."""
+        try:
+            self.store.ensure(create=False)
+        except RelayError:
+            return None
+        self.store.sync()
+        return self.store.load()
 
     def pickup(self, budget_units=None, force=False, trail_tokens=None) -> str:
         r = self.repo
@@ -627,7 +659,7 @@ class Relay:
 
     def _checkpoint(self, state: dict, summary: str, notes: str, commit_code: bool, warnings: list[str]) -> dict:
         r = self.repo
-        committed = None
+        committed, problem = None, ""
         if commit_code and r.dirty():
             subject = " ".join(summary.split())
             subject = subject if len(subject) <= 90 else subject[:89] + "…"
@@ -639,27 +671,36 @@ class Relay:
                     break
             committed = not r.dirty()
             if not committed:
-                warnings.append(
-                    "Code was NOT committed: a commit hook rejected it twice. Fix what it reports, then checkpoint "
-                    f"again. Hook output: {(p.stderr or p.stdout).strip()[:400]}"
-                )
+                why = (p.stderr or p.stdout).strip()
+                signing = re.search(r"gpg|failed to sign|signing key", why, re.I)
+                problem = f"Code was NOT committed: {'git could not sign the commit' if signing else 'a commit hook rejected it twice'}: {why[:400]}"
+                warnings.append(problem + "\nFix what it reports, then checkpoint again.")
         code_sha = r.head()
         pushed = None
         if r.has_remote:
             p = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False)
             pushed = p.returncode == 0
-            if not pushed:  # usually: someone pushed to the branch behind the relay's back
+            why = p.stderr
+            behind = re.search(r"non-fast-forward|fetch first|cannot lock ref", why)
+            if behind:  # someone pushed to the branch behind the relay's back
                 if git(r.top, "pull", "-q", "--rebase", "--autostash", "origin", r.branch, check=False).returncode == 0:
                     pushed = git(r.top, "push", "-q", "-u", "origin", r.branch, check=False).returncode == 0
                     code_sha = r.head()
                 else:
                     git(r.top, "rebase", "--abort", check=False)
             if not pushed and git(r.top, "ls-remote", "-q", "--heads", "origin", check=False).returncode != 0:
-                warnings.append(
+                problem = (
                     "Code was NOT pushed: the remote cannot be reached. It is committed on this machine; "
                     "wait a little, then try again."
                 )
+                warnings.append(problem)
+            elif not pushed and not behind:
+                rows = [re.sub(r"^(?:remote|error|fatal):\s*", "", x).strip() for x in why.splitlines()]
+                rows = [x for x in rows if x and not x.startswith(("To ", "hint:", "failed to push some refs"))]
+                problem = "Code was NOT pushed: git or the remote refused it: " + _shared("; ".join(rows)[:600])
+                warnings.append(problem)
             elif not pushed:
+                problem = f"Code was NOT pushed: `{r.branch}` on the remote has changes that conflict with yours."
                 warnings.append(
                     f"Code was NOT pushed: `{r.branch}` on the remote has changes that conflict with yours. "
                     f"Run `git pull --rebase origin {r.branch}`, resolve the conflicts, then checkpoint again."
@@ -672,6 +713,7 @@ class Relay:
             "n": len(state["checkpoints"]) + 1, "stretch": state["stretch"], "driver": self.me,
             "ts": now_iso(), "code_sha": code_sha, "summary": summary, "notes": notes,
             "spent_units": spent, "events": n_events, "code_pushed": pushed, "code_committed": committed,
+            **({"problem": _short(problem, 400)} if problem else {}),
         }
         state["checkpoints"].append(cp)
         return cp
@@ -801,8 +843,9 @@ class Relay:
         self._require_driver(state)
         return self._release(state, "park", question, self.me, "Parked: waiting on a human")
 
-    def pass_turn(self, why: str = "", cooldown: int = 3600) -> str:
-        """Give the turn to the next person without an agent: for when this account is out of budget."""
+    def pass_turn(self, why: str = "", cooldown: int = 3600, alone: bool = False) -> str:
+        """Give the turn to the next person without an agent: for when this account is out of budget.
+        alone: if there is nobody else, give up a turn I am driving to my own listener."""
         state = self._load()
         if state.get("status", "active") != "active":
             raise RelayError(f"This relay is {state.get('status')}; there is no turn to pass.")
@@ -812,6 +855,11 @@ class Relay:
         until = datetime.fromtimestamp(time.time() + cooldown, timezone.utc).isoformat(timespec="seconds")
         state.setdefault("out", {})[self.me] = until
         nxt = self._next_in_rotation(state)
+        if not nxt and driving and alone:
+            state["out"].pop(self.me)
+            return self._release(
+                state, "handoff", clean(why, MAX_SUMMARY) or "Continue from here: the session that was driving stopped.", self.me, "Passed mid-turn"
+            )
         if not nxt:
             raise RelayError("There is nobody else in this relay to pass the turn to.")
         why = clean(why, MAX_SUMMARY) or "is out of budget for now"
@@ -1019,7 +1067,7 @@ class Relay:
         if ahead:
             out.append(
                 f"NOT PUSHED: {ahead} relay change(s) are saved only on this machine, so teammates cannot see them. "
-                "Check your connection and run `relay status` again."
+                f"Check your connection and run `{relay_cmd()} status` again."
             )
         else:
             out += flush_outbox(self.repo, {self.repo.branch})
@@ -1043,6 +1091,8 @@ class Relay:
     def say(self, message: str) -> str:
         """A human message into the local thread (CLI only)."""
         state = self._load()
+        if state.get("status") == "done":
+            raise RelayError(f"this relay is finished, so nobody would read that. Start another one with `{relay_cmd()} up \"<goal>\"`.")
         th = self._thread(state)
         if not isinstance(th, LocalThread):
             return f"This relay uses {th.describe()}: reply there instead."
@@ -1056,6 +1106,6 @@ class Relay:
         if self.me not in set(state.get("members", [])) | set(state["people"]):
             return (
                 f"Recorded, but you (@{self.me}) are not a member of this relay, so the agent will not act on it. "
-                "A member can bring you in by handing off to you."
+                f"Run `{relay_cmd()} up` to join, then say it again."
             )
         return "Sent."
