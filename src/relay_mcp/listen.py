@@ -482,7 +482,10 @@ def join(repo: Repo, branch: str, me: str) -> bool:
     def g(*args, input=None):
         p = subprocess.run(["git", *args], cwd=str(repo.top), env=env, input=input, capture_output=True, text=True)
         if p.returncode != 0:
-            raise RelayError(f"could not join: {(p.stderr or p.stdout).strip()[:200]}")
+            why = (p.stderr or p.stdout).strip()
+            if args[0] == "push" and re.search(r"cannot lock ref|fetch first|non-fast-forward", why):
+                return None  # someone else changed the log at the same moment; the next poll tries again
+            raise RelayError(f"could not join: {why[:200]}")
         return p.stdout.strip()
 
     try:
@@ -491,15 +494,9 @@ def join(repo: Repo, branch: str, me: str) -> bool:
         blob = g("hash-object", "-w", "--stdin", input=json.dumps({"login": me, "ts": now_iso()}) + "\n")
         g("update-index", "--add", "--cacheinfo", f"100644,{blob},joins/{me}.json")
         commit = g("-c", "commit.gpgsign=false", "commit-tree", g("write-tree"), "-p", ref, "-m", f"relay: {me} joins")
-        try:
-            g("push", "-q", "origin", f"{commit}:refs/heads/relay-log/{branch}")
-        except RelayError as e:
-            if re.search(r"cannot lock ref|fetch first|non-fast-forward", str(e)):
-                return False  # someone else changed the log at the same moment; the next poll tries again
-            raise
+        return g("push", "-q", "origin", f"{commit}:refs/heads/relay-log/{branch}") is not None
     finally:
         index.unlink(missing_ok=True)
-    return True
 
 
 def run_once(repo: Repo, opts: Options, say=print) -> int:

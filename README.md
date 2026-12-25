@@ -79,7 +79,7 @@ Relay treats the task like a thread and your accounts like cores.
 | **Thread** | One task, worked by one agent at a time |
 | **Core** | A teammate's account; each pays for the time it runs |
 | **Time slice** | A turn, sized in units of usage |
-| **Context switch** | A handoff. The next agent loads the goal, every checkpoint and the recent work |
+| **Context switch** | A handoff. The next agent loads the goal, every checkpoint, what teammates said and the recent work |
 | **Shared memory** | The session log on a git branch, not just a summary. Search it, or read any step in full |
 | **Blocked** | Needs a human: the agent asks in the thread and waits for a reply |
 
@@ -103,6 +103,8 @@ The single agent also wrote more, so don't read this as "relay is cheaper". Read
 **What if someone's laptop is closed, or they run out?** The next person takes over from the last checkpoint. [What keeps it moving](docs/guide.md#what-keeps-it-moving).
 
 **Can two agents overwrite each other?** Only one drives at a time, and git decides who gets the seat.
+
+**Don't details get lost after a few handoffs?** They did, so we tested what a handoff has to carry, in about 150 agent turns. After four handoffs the notes said "shipping rules" and the rules themselves were gone. Now every agent sees what teammates said word for word, and all 24 test turns got every rule right, for about 20% less usage than with notes alone ([what we measured](docs/design.md#what-a-handoff-carries)).
 
 ## Before you use it
 

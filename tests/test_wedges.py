@@ -147,3 +147,19 @@ def test_a_folder_left_in_the_middle_of_a_rebase_is_used_again(world, monkeypatc
     world.as_("alice").pickup()
     world.as_("alice").handoff("go on")
     assert listen_as(world, monkeypatch, "bob", "finish")[0] == 1 and state_of(world)["status"] == "done"
+
+
+def test_two_people_joining_at_once_is_quiet(world):
+    from relay_mcp.listen import LOG_REF, join
+    from relay_mcp.store import Repo
+
+    sh(world.a, "git", "switch", "-q", "-c", RR)
+    world.as_("alice").start("Ship it")
+    deep = world.tmp / ("long" * 40) / "origin.git"  # git gives the reason after the address, which can be long
+    deep.parent.mkdir()
+    sh(world.tmp, "git", "clone", "-q", "--bare", str(world.remote), str(deep))
+    for d in (world.a, world.b):
+        sh(d, "git", "remote", "set-url", "origin", str(deep))
+        sh(d, "git", "fetch", "-q", "origin", f"+refs/heads/relay-log/{RR}:{LOG_REF}{RR}")
+    assert join(Repo(str(world.a)), RR, "bob") is True
+    assert join(Repo(str(world.b)), RR, "cara") is False  # its copy of the log is from before bob joined

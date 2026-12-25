@@ -48,3 +48,10 @@ def test_a_very_long_conversation_is_cut_from_the_start(relay):
     seen = relay.as_("bob").pickup()
     assert "message7" in seen and "message0" not in seen and "earlier ones not shown" in seen
     assert len(seen) < MAX_INBOX + 6000
+
+
+def test_messages_keep_their_order_within_a_second(relay):
+    for n in range(12):
+        relay.as_("bob").say(f"rule {n:02}")
+    seen = relay.as_("alice").checkpoint("one")
+    assert [seen.index(f"rule {n:02}") for n in range(12)] == sorted(seen.index(f"rule {n:02}") for n in range(12))
