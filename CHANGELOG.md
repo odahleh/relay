@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When a relay needs a human, everyone running `relay up` sees the question and gets a desktop notification, and can type the answer in that same terminal. Before, only the person whose agent asked saw it, and answering took a second terminal.
+
 ## 0.2.1 (2026-12-26)
 
 **Security.** An independent review found ways for someone who can push to the repository to do more than relay promises. Update by running the same command again (with `uv tool install`, run `uv tool upgrade agent-relay`), and restart a `relay up` that is still running.

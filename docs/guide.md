@@ -45,7 +45,7 @@ flowchart LR
 | --- | --- |
 | **The agent cannot start** | If someone's agent is logged out or missing, their turn passes to the next person and their listener says what to run. With nobody else around, it waits and tries again. |
 | **Someone's agent keeps failing** | After two failed runs, for whatever reason, the turn passes to the next person. The relay only asks for a human when everyone's agent has failed. |
-| **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
+| **It needs a human** | The agent posts its question in the thread and parks. Everyone running `relay up` sees it, with a desktop notification, and can type the answer right there. Any reply from a teammate wakes it. |
 | **The person who asked is gone** | If they do not come back within the grace period after a reply, the next person continues. |
 | **It gets stuck** | If an unattended agent ends normally twice without progress, the relay parks itself and says so in the thread. |
 | **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
@@ -55,8 +55,9 @@ flowchart LR
 A listener usually runs out of sight. Every pickup, exit, park, pass and warning is:
 
 - printed, with the agent's question in full when it parks;
+- shown as a desktop notification when a relay needs an answer or is finished (`--no-notify` turns that off; on Linux it needs `notify-send`);
 - appended to `.git/relay/listen/events.log`, one JSON object per line;
-- sent to a command of yours with `relay up --on-event CMD`. The event arrives as JSON on stdin and in `$RELAY_EVENT`, `$RELAY_BRANCH` and `$RELAY_MESSAGE`.
+- sent to a command of yours, instead of the notifications, with `relay up --on-event CMD`. The event arrives as JSON on stdin and in `$RELAY_EVENT`, `$RELAY_BRANCH` and `$RELAY_MESSAGE`.
 
 ```sh
 relay up --on-event 'osascript -e "on run argv" -e "display notification (item 1 of argv) with title \"relay\"" -e "end run" "$RELAY_MESSAGE"'
