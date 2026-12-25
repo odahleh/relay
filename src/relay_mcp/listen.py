@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import codex
-from .core import MAX_GOAL, Relay
+from .core import MAX_GOAL, Relay, shares
 from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
 from .store import NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
@@ -544,7 +544,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         seen = loc.get("listen", {}).get(branch)
         if seen and not seen.get("told_done"):  # only relays this listener took part in
             last = (state.get("handoffs") or [{}])[-1]
-            emit("finished", branch, f"finished by @{last.get('from')}." + ("" if state.get("parent") else f" {what_now(repo, branch)}"), notes=last.get("notes") or "")
+            emit("finished", branch, f"finished by @{last.get('from')}." + ("" if state.get("parent") else f" It took {shares(state.get('people') or {})}. {what_now(repo, branch)}"), notes=last.get("notes") or "")
             seen["told_done"] = True
             repo.save_local(loc)
             old = agent_folder(repo, branch)
@@ -744,7 +744,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     if status_after == "parked" and mine_last:
         emit("parked", branch, f"the agent needs a human. Its question:\n\n{last.get('notes') or ''}\n\n{how_to_answer(after)}\n", question=last.get("notes") or "", exit_code=code)
     elif status_after == "done":
-        emit("finished", branch, f"the relay is finished.\n\n{last.get('notes') or ''}\n\n" + ("" if state.get("parent") else what_now(repo, branch) + "\n"), exit_code=code)
+        emit("finished", branch, f"the relay is finished.\n\n{last.get('notes') or ''}\n\n" + ("" if state.get("parent") else f"It took {shares(after.get('people') or {})}.\n{what_now(repo, branch)}\n"), exit_code=code)
         loc = repo.local()
         loc.setdefault("listen", {}).setdefault(branch, {})["told_done"] = True
         repo.save_local(loc)
