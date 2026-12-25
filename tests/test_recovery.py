@@ -226,3 +226,12 @@ def test_a_handoff_names_its_commit_and_does_not_ask_for_another(world):
     out = world.as_("alice", ta).handoff("Added x to app.py. Next: y.")
     assert "QUANTUM REACHED" not in out and "no longer driving" in out
     assert sh(world.a, "git", "log", "-1", "--format=%s").strip().endswith("Added x to app.py.")
+
+
+def test_an_unattended_agent_does_not_waste_a_handoff(world, monkeypatch):
+    ta = Transcript(world.tmp / "alice.jsonl")
+    world.as_("alice", ta).start("Ship it", teammates=["bob"], quantum_units=10_000)
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+    ta.say("hi", usage={"input_tokens": 1000, "output_tokens": 0})
+    assert "NOT ENDED: only 10%" in world.as_("alice", ta).handoff("one step done")
+    assert "Handed off" in world.as_("alice", ta).handoff("the user asked for it")

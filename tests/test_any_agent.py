@@ -43,7 +43,7 @@ def test_two_unknown_agents_finish_a_relay(world, monkeypatch, tmp_path):
     monkeypatch.chdir(world.a)
     if sh(world.a, "git", "status", "--porcelain").strip():
         sh(world.a, "git", "stash", "-u")
-    branch = kick_off("Ship it")
+    branch = kick_off("Ship it", 1)  # a turn that is used up at once
     assert sh(world.a, "git", "branch", "--show-current") == before or branch == before.strip()
     # nobody has joined, so alice's agent is first; bob joins while it is alice's turn or right after
     assert "it is your turn" in poll("alice", world.a)

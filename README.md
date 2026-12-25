@@ -76,7 +76,16 @@ Relay treats the task like a thread and your accounts like cores.
 
 ## Fair questions
 
-**Doesn't handing off burn tokens twice?** Each handoff costs something: the next agent starts fresh and has to read in. @@COST@@
+**Doesn't handing off burn tokens twice?** Each handoff costs something: the next agent starts fresh and has to read in. So relay keeps it small. A pickup loads a capped brief instead of the whole history, and turns are long by default. In our test the next agent spent about 30k units getting up to speed, roughly 8% of a default turn.
+
+Most of what a long session spends goes on re-reading its own growing context on every call, and a handoff resets that. We had agents build the same 16-stage project both ways, twice each, on Sonnet:
+
+| | Units | Handoffs | Code written |
+| --- | --- | --- | --- |
+| Relay, two seats | 1.2M and 1.4M | 2 and 4 | 2.5k and 2.3k lines, 328 and 546 tests |
+| One agent, one session | 3.0M and 3.4M | none | 3.3k and 3.1k lines, 1,095 and 1,124 tests |
+
+The single agent also wrote more, so don't read this as "relay is cheaper". Read it as: handoffs did not double the bill. On short tasks they do show: with turns set very small, a six-step toy task cost about twice as much as one agent alone. (A unit is one input token's worth of price; [details](docs/guide.md#budgets-and-units).)
 
 **Isn't this account sharing?** No. Everyone uses their own login on their own machine, running the official program. Relay never sees a password or token and has no server; what is shared is the work, through your git remote. It is still automation on your account, though, so check that your plan's terms fit how you use it. API keys work too.
 

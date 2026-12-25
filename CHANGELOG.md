@@ -11,6 +11,7 @@ From an outside review before the first public release.
 - Everything read from the shared log is checked first, so a bad `state.json` can no longer reach git options, file names or notifications, post to another repository, or stop other relays.
 - `relay up "<goal>"` reports a relay that could not reach `origin`, and takes it back. `relay up` checks that you can commit and push.
 - Secrets are also redacted inside commands, written files and numbered file reads.
+- Unattended agents no longer hand off with most of their turn left.
 - Stopping an agent stops everything it started, and one login on two machines runs one agent per turn.
 - A relay with the same words as a teammate's gets its own branch, and default branches with other names than `main` are recognised.
 

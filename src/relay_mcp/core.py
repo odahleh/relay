@@ -757,6 +757,17 @@ class Relay:
         self._require_driver(state)
         nxt = (next_person or "").strip().lstrip("@") or self._next_in_rotation(state)
         self._check_names([nxt] if nxt else [])
+        lb = self._lb()
+        if os.environ.get("RELAY_UNATTENDED") and state.get("quantum") and not lb.get("early"):
+            frac = self.budget_status(state)[1]
+            if frac is not None and frac < 0.6:  # every handoff costs the next agent a read-in, so do not spend one early
+                lb["early"] = True
+                self._save_local()
+                return (
+                    f"NOT ENDED: only {frac:.0%} of your turn is used, and you are still driving. Keep working on the goal; the "
+                    "checkpoint that uses up the turn hands off by itself. If the goal is met, call end with outcome='finished'. "
+                    "If there is a real reason to hand off now, such as the user asking for it, call end again."
+                )
         # The summary names the commit, so say what the turn did: the first sentence of the notes.
         first = re.split(r"(?<=[.!?])\s|\n", clean(notes, MAX_NOTES).strip(), maxsplit=1)[0]
         return self._release(state, "handoff", notes, nxt, summary or first or "Handoff")

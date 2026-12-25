@@ -186,6 +186,6 @@ Five tools, so the relay itself costs little context. People use the `relay` com
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
 - **Hands-free mode needs each person's machine on** with `relay up` running. It has run a handful of small real tasks so far, one of them with two people on two accounts. Start with something low-stakes.
 - **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 and codex-cli 0.180 but never against a real limit. If it misses, the relay parks for a human instead of passing on.
-- **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under 500k units waste a noticeable share on switching.
+- **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under the default 400k waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.
 - The transcript formats of Claude Code and Codex are internal and may change; relay skips what it does not recognise.
