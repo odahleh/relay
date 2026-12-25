@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import codex
 from .core import Relay
 from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts
 from .store import Repo, Store, own_case, safe_name
@@ -49,7 +50,7 @@ TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
 UNTRUSTED = "this workspace has not been trusted"
 # What an agent prints when the account has no usage left. Only checked on a failed run.
 LIMIT_RE = re.compile(
-    r"usage limit|rate limit|hit your (?:[\w'-]+ ){0,3}limit|limit reached|rate_limit_error|out of (?:extra usage|usage credits)|credit balance (?:is )?too low",
+    r"usage limit|rate limit|hit your (?:[\w'-]+ ){0,3}limit|limit reached|rate_limit_error|usage_limit_reached|(?:out of|purchase more) credits|out of (?:extra usage|usage credits)|credit balance (?:is )?too low",
     re.I,
 )
 # What it prints when nobody is signed in on this machine. Also only checked on a failed run.
@@ -70,21 +71,51 @@ class Options:
     grace: int = 600  # seconds to wait for the assigned person before the next in line steps in
     timeout: int = 7200  # longest a single unattended run may last
     permission_mode: str = "acceptEdits"
-    claude_args: list[str] = field(default_factory=list)
+    agent_args: list[str] = field(default_factory=list)
+    agent: str = "claude"  # "codex", or the command line of any other agent
+    allow: list[str] = field(default_factory=list)  # shell commands an unattended Claude Code may run
     max_stalls: int = 2
     stale: int = 1800  # seconds without a checkpoint before a driver counts as gone
     cooldown: int = 3600  # seconds to sit out after hitting a usage limit
-    auth_cooldown: int = 900  # seconds to sit out when Claude Code cannot start on this machine
+    auth_cooldown: int = 900  # seconds to sit out when the agent cannot start on this machine
     on_event: str = ""  # shell command run for every event, with the event as JSON on stdin
     full: bool = False  # give unattended agents everything: subagents, web, skills, other MCP servers
     named_only: bool = False  # do not join open relays; only take turns in relays that name me
 
 
-def cannot_start(code: int, output: str) -> str:
-    """Why Claude Code could not run on this machine at all, or "" if that is not what went wrong."""
+# What people call it, how to sign in, where to get it.
+AGENTS = {
+    "claude": ("Claude Code", "claude auth login", "https://claude.com/claude-code"),
+    "codex": ("Codex", "codex login", "https://developers.openai.com/codex"),
+}
+
+
+def about(agent: str) -> tuple[str, str, str]:
+    name = (shlex.split(agent) or ["the agent"])[0]
+    return AGENTS.get(agent) or (f"`{name}`", f"{name}", "its website")
+
+
+def custom_command(agent: str, prompt: str) -> list[str]:
+    """Any other agent: its command with the prompt put in place of {prompt}, or added at the end."""
+    relay = shlex.quote(str(Path(sys.executable).parent / "relay"))
+    prompt += (
+        f"\n\nIf you have no relay tools, they are also shell commands:\n{relay} pickup [--force]\n"
+        f'{relay} checkpoint "what this step did" --notes "..."\n'
+        f'{relay} end handoff|finished|needs_human --notes "..."\n{relay} recall "words to search for"\n'
+        "Use --notes - to read long notes from standard input."
+    )
+    words = shlex.split(agent)
+    if any("{prompt}" in w for w in words):
+        return [w.replace("{prompt}", prompt) for w in words]
+    return [*words, prompt]
+
+
+def cannot_start(code: int, output: str, agent: str = "claude") -> str:
+    """Why the agent could not run on this machine at all, or "" if that is not what went wrong."""
+    name = about(agent)[0]
     if code == 127:
-        return "Claude Code is not installed here"
-    return "Claude Code is not logged in here" if AUTH_RE.search(output) else ""
+        return f"{name} is not installed here"
+    return f"{name} is not logged in here" if AUTH_RE.search(output) else ""
 
 
 def last_line(output: str) -> str:
@@ -190,25 +221,32 @@ def dedicated(wd: Path) -> bool:
 
 def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str, expect: str = "", pid_path: Path | None = None) -> int:
     # Do not leak this process's own agent session into the child.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") or k == "CLAUDE_CONFIG_DIR"}
-    env.update(RELAY_SESSION_ID=session_id, RELAY_REPO=str(wd), RELAY_USER=me, RELAY_UNATTENDED="1", RELAY_EXPECT=expect)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k == "CLAUDE_CONFIG_DIR"}
+    ours = {
+        "RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me,
+        "RELAY_UNATTENDED": "1", "RELAY_EXPECT": expect, "RELAY_AGENT": opts.agent if opts.agent in AGENTS else "other",
+    }
+    env.update(ours)
     custom = os.environ.get("RELAY_AGENT_CMD")
     if custom:
         cmd = shlex.split(custom)
         env["RELAY_PROMPT"] = prompt
     else:
-        server = {
-            "command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"],
-            "env": {"RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me, "RELAY_UNATTENDED": "1", "RELAY_EXPECT": expect},
-            "alwaysLoad": True,  # or the agent spends its first call looking the relay tools up
-        }
+        server = {"command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"], "env": ours}
+    if not custom and opts.agent == "codex":
+        rollout = codex.find_rollout(wd, within=7 * 86400) if resume else None
+        cmd = codex.command(wd, prompt, server, codex.thread_id(rollout) if rollout else "", opts.full, opts.agent_args)
+    elif not custom and opts.agent not in AGENTS:
+        cmd = custom_command(opts.agent, prompt)
+    elif not custom:
+        server["alwaysLoad"] = True  # or the agent spends its first call looking the relay tools up
         cmd = ["claude", "-p", prompt, "--mcp-config", json.dumps({"mcpServers": {"relay": server}})]
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
-        cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay"]
+        cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay", *(f"Bash({c}:*)" for c in opts.allow)]
         if not opts.full:
             # Every tool description is paid for on a cold pickup, and again (cached) on every call after it.
             cmd += ["--strict-mcp-config", "--tools", CORE_TOOLS]
-        cmd += opts.claude_args
+        cmd += opts.agent_args
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a") as log:
         log.write(f"\n=== {now_iso()} {'resume' if resume else 'pickup'} in {wd}\n")
@@ -232,6 +270,20 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
         except FileNotFoundError:
             log.write(f"\n=== `{cmd[0]}` not found\n")
             return 127
+
+
+def kick_off(goal: str, turn: int | None = None) -> str:
+    """Start a relay from the terminal, and leave the first turn to this person's listener."""
+    repo = Repo()
+    if repo.dirty():
+        raise RelayError("you have uncommitted changes, and a relay would commit them. Commit or stash them first.")
+    before = repo.branch
+    Relay(resolve=False).start(goal, quantum_units=turn)
+    relay = Relay(resolve=False)
+    relay.handoff("Nothing has been done yet: this is the first turn.", relay.me, summary="Started")
+    if before and before != relay.repo.branch:
+        git(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
+    return relay.repo.branch
 
 
 def emitter(repo: Repo, opts: Options, say):
@@ -355,7 +407,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     info = loc.setdefault("listen", {}).setdefault(branch, {})
     mine = state.get("driver") == me
     if info.get("blocked_until", 0) > time.time():
-        return 0  # Claude Code cannot start here and nobody else can take the turn; try again later
+        return 0  # the agent cannot start here and nobody else can take the turn; try again later
     try:
         reason, resume, replies = None, False, ""
         if (
@@ -441,21 +493,21 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         emit(
             "warning", branch,
             "note: Claude Code ignored this project's allowed commands because you have not "
-            f"trusted the folder. Open Claude Code once in {repo.top} and accept the prompt, or pass "
-            "--claude-args \"--allowedTools '…'\".",
+            f"trusted the folder. Open Claude Code once in {repo.top} and accept the prompt, or use "
+            "--allow \"npm test\".",
         )
         loc.setdefault("listen", {})[branch] = {**info, "warned_trust": True}
         repo.save_local(loc)
     if code != 0 and not (after.get("driver") and not holding) and after.get("status", "active") == "active":
         tail = output[-3000:]
-        broken = cannot_start(code, tail)
+        broken = cannot_start(code, tail, opts.agent)
         limited = not broken and bool(LIMIT_RE.search(tail))
         if broken or limited:
             # Nothing is wrong with the task, so this is not a stall and must not stop the relay for everyone.
             if broken:
                 event, problem, pause, retry = "unavailable", broken, opts.auth_cooldown, min(opts.auth_cooldown, 300)
                 reason = f"cannot take a turn right now ({broken})"
-                fix = " To rejoin: " + ("install it from https://claude.com/claude-code." if code == 127 else "run `claude auth login`.")
+                fix = " To rejoin: " + (f"install it from {about(opts.agent)[2]}." if code == 127 else f"run `{about(opts.agent)[1]}`.")
             else:
                 event, problem, pause, retry = "limit", f"@{me} hit a usage limit", opts.cooldown, opts.cooldown
                 reason, fix = "hit their usage limit", ""
@@ -507,14 +559,14 @@ def _waiting() -> None:
         print(f"\r\033[KWaiting for a turn… last checked {time.strftime('%H:%M:%S')}", end="", flush=True)
 
 
-def listen(opts: Options, once: bool = False, say=_say) -> int:
+def listen(opts: Options, once: bool = False, say=_say, started: bool = False) -> int:
     repo = Repo()
     lock = repo.relay_dir / "listen.lock"
     repo.relay_dir.mkdir(parents=True, exist_ok=True)
     other = noted_process(lock)
     if other:
-        say(f"Relay is already waiting for turns here (pid {other}).")
-        return 1
+        say(f"Relay is already waiting for turns here (pid {other})" + (", so it takes the first turn." if started else "."))
+        return 0 if started else 1
     note_process(lock, os.getpid())
     try:
         if not once:

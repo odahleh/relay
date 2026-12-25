@@ -20,7 +20,7 @@ It has five tools: start, pickup, checkpoint, end, recall.
 
 Starting: when the user asks to start a relay, call start with the goal. That is all it \
 needs: do not ask the user about teammates, turn sizes, branches or budgets. Teammates \
-running `relay listen` in the repository join by themselves, turns have a default size, \
+running `relay up` in the repository join by themselves, turns have a default size, \
 and a branch is made if you are on the default one. Pass teammates, quantum_units or \
 thread (an issue / pull request number for updates) only if the user gave them.
 
@@ -95,7 +95,7 @@ def start(
     goal: what the task is, in a sentence or two.
     Only the goal is needed. Everything else has a default; pass it only if the user asked for it.
     teammates: GitHub logins, in turn order, to limit the relay to those people. Omit for an open relay:
-      anyone running `relay listen` in this repository joins the rotation by themselves.
+      anyone running `relay up` in this repository joins the rotation by themselves.
     quantum_units: turn size in input-token equivalents. When a turn reaches it, the agent hands off to the
       next person, whose listener picks up automatically. Omit for the default; 0 means people hand off by hand.
     thread: where progress is posted and teammates reply: an existing issue or pull request number ("42"),

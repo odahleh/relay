@@ -42,6 +42,9 @@ def clean(text: str | None, limit: int) -> str:
     return text
 
 
+UNITS_PER_MINUTE = 40_000  # for agents whose usage cannot be read: a default turn is 10 minutes
+
+
 def _short(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -117,6 +120,15 @@ class Relay:
     def budget_status(self, state: dict) -> tuple[str, float | None]:
         """A line for the agent, and how far through the turn / budget I am (if known)."""
         spent, usage = self.spent()
+        if spent is None and state.get("quantum") and os.environ.get("RELAY_UNATTENDED") and self._lb().get("started_at"):
+            # No usage to read from this agent, so the turn is measured by the clock instead.
+            minutes = (time.time() - parse_ts(self._lb()["started_at"]).timestamp()) / 60
+            allowed = state["quantum"] / UNITS_PER_MINUTE
+            frac = minutes / allowed
+            line = f"Turn: {minutes:.0f} of {allowed:.0f} minutes (this agent's token usage is not readable)."
+            if frac >= 1 and self._next_in_rotation(state):
+                line += " QUANTUM REACHED: call end(outcome='handoff') now so the next person's agent takes over."
+            return line, frac
         if spent is None:
             return "Budget: not tracked (no session transcript found for this agent).", None
         parts: list[str] = []
@@ -178,7 +190,7 @@ class Relay:
         if err:
             warnings.append(
                 f"The relay log was NOT pushed ({err}). It is saved on this machine and goes out with the next "
-                "relay command or `relay listen` poll; until then teammates and the thread do not see it."
+                "relay command or `relay up` poll; until then teammates and the thread do not see it."
             )
         else:
             warnings += flush_outbox(self.repo, {self.repo.branch})
@@ -328,7 +340,7 @@ class Relay:
             raise RelayError("A relay already exists on this branch. Call `pickup` to join it.")
         others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
         rotation = [self.me, *dict.fromkeys(others)]
-        is_open = not others  # nobody named: whoever runs `relay listen` in this repository joins the rotation
+        is_open = not others  # nobody named: whoever runs `relay up` in this repository joins the rotation
         members = sorted(rotation)
         state = {
             "version": 1, "goal": goal, "branch": r.branch, "created_at": now_iso(),
@@ -369,7 +381,7 @@ class Relay:
                 if quantum_units and not is_open else []
             ),
             *(
-                [f"Open relay: teammates running `relay listen` in this repository join by themselves and take turns of {fmt(quantum_units)} units."]
+                [f"Open relay: teammates running `relay up` in this repository join by themselves and take turns of {fmt(quantum_units)} units."]
                 if quantum_units and is_open else []
             ),
             f"Thread: {self._thread(state).describe()}",
@@ -528,7 +540,11 @@ class Relay:
         everything = list(self.store.iter_events())
         # Relay's own calls are already shown above, as checkpoints and notes.
         own = {ev.get("id") for _, _, ev in everything if ev["kind"] == "tool_use" and "relay" in ev.get("tool", "")}
-        events = [e for e in everything if not (e[2].get("id") and e[2]["id"] in own)]
+        asked = {ev.get("id") for _, _, ev in everything if ev["kind"] == "tool_use"}  # a result alone is the pickup that opened a turn
+        events = [
+            e for e in everything
+            if e[2].get("id") not in own and not (e[2]["kind"] == "tool_result" and e[2].get("id") not in asked)
+        ]
         picked: list[str] = []
         used = 0
         for stretch, _, ev in reversed(events):
@@ -646,7 +662,7 @@ class Relay:
         if not notes:
             raise RelayError("Give notes: the state of the task, a summary, or the question for a human.")
         cp = self._checkpoint(state, summary, notes, True, warnings)
-        budget_line, _ = self.budget_status(state)
+        budget_line = re.sub(r" (?:QUANTUM REACHED|NEARLY SPENT|OVER BUDGET|The turn is used up)[^\n]*", "", self.budget_status(state)[0])
         stuck = "committed" if cp.get("code_committed") is False else "pushed" if cp.get("code_pushed") is False else ""
         if stuck and kind == "park":
             notes += f"\n\n(This turn's code could not be {stuck}. It is in `{self.repo.top}` on @{self.me}'s machine.)"
@@ -683,7 +699,7 @@ class Relay:
         else:
             who = f"@{nxt}" if nxt else "whoever is next"
             how = (
-                f"{who}'s listener picks this up automatically if it is running (`relay listen`)."
+                f"{who}'s listener picks this up automatically if it is running (`relay up`)."
                 if auto else f"To continue: check out `{state['branch']}` and tell your agent to pick up the relay."
             )
             body = f"**Handoff** from @{self.me} to {who} · `{sha}`\n\n{notes}\n\n{how}"
@@ -704,11 +720,13 @@ class Relay:
         out.append("You are no longer driving. Stop working on this task now.")
         return "\n".join(out)
 
-    def handoff(self, notes: str, next_person: str | None = None, summary: str = "Handoff") -> str:
+    def handoff(self, notes: str, next_person: str | None = None, summary: str = "") -> str:
         state = self._load()
         self._require_driver(state)
         nxt = (next_person or "").strip().lstrip("@") or self._next_in_rotation(state)
-        return self._release(state, "handoff", notes, nxt, summary)
+        # The summary names the commit, so say what the turn did: the first sentence of the notes.
+        first = re.split(r"(?<=[.!?])\s|\n", clean(notes, MAX_NOTES).strip(), maxsplit=1)[0]
+        return self._release(state, "handoff", notes, nxt, summary or first or "Handoff")
 
     def finish(self, summary: str) -> str:
         state = self._load()
@@ -921,7 +939,7 @@ class Relay:
             *(
                 [
                     f"Round robin: {fmt(state['quantum'])} units per turn, order " + " → ".join("@" + x for x in state.get("rotation", []))
-                    + (" (open: anyone running `relay listen` here joins)" if state.get("open") else "")
+                    + (" (open: anyone running `relay up` here joins)" if state.get("open") else "")
                 ]
                 if state.get("quantum") else []
             ),

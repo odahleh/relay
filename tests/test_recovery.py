@@ -216,3 +216,13 @@ def test_a_turn_that_was_cut_short_brings_more_of_the_trail(world):
     sh(world.b, "git", "fetch", "-q")
     sh(world.b, "git", "switch", "-q", "relay/ship-it")
     assert "thought 20" in world.as_("bob").pickup(force=True)
+
+
+def test_a_handoff_names_its_commit_and_does_not_ask_for_another(world):
+    ta = Transcript(world.tmp / "alice.jsonl")
+    world.as_("alice", ta).start("Ship it", teammates=["bob"], quantum_units=1)
+    (world.a / "app.py").write_text("x = 1\n")
+    ta.say("hi", usage={"input_tokens": 100, "output_tokens": 200})
+    out = world.as_("alice", ta).handoff("Added x to app.py. Next: y.")
+    assert "QUANTUM REACHED" not in out and "no longer driving" in out
+    assert sh(world.a, "git", "log", "-1", "--format=%s").strip().endswith("Added x to app.py.")

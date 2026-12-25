@@ -66,7 +66,7 @@ def test_up_stops_with_the_fix(world, tools, monkeypatch, tmp_path):
 def test_up_works_when_claude_does_not_report_its_login(world, tools):
     tools.make("claude", 'case "$*" in "auth status") echo "unknown command"; exit 1;; esac')
     good, out = run_setup()
-    assert good and "already in Claude Code" in out
+    assert good and "Claude Code already has relay" in out
 
 
 def test_limit_and_login_messages():
@@ -133,7 +133,7 @@ def test_status_without_a_relay_says_how_to_start(world, monkeypatch, capsys):
     world.as_("bob")
     monkeypatch.chdir(world.b)
     assert cli.main(["status"]) == 1
-    assert "Start a relay: <goal>" in capsys.readouterr().err
+    assert 'up "<goal>"' in capsys.readouterr().err
 
 
 def test_recall_searches_long_commands(world):

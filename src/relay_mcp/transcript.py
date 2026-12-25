@@ -1,12 +1,11 @@
-"""Harness adapter: Claude Code session transcripts.
+"""Session transcripts of the agents relay knows: Claude Code and Codex.
 
-Reads the JSONL transcript Claude Code writes locally and turns it into
-harness-neutral events plus token usage. The transcript format is internal to
-Claude Code and can change between versions, so everything here is defensive:
-unknown lines are skipped, never fatal.
+Both write JSONL files locally. This module finds the file of the session that is
+calling us and turns it into harness-neutral events plus token usage. The formats
+are internal to each agent and can change between versions, so everything here is
+defensive: unknown lines are skipped, never fatal.
 
-Other harnesses can be supported by adding a module with the same four
-functions: find_transcript, read_new, normalize, usage_since.
+Claude Code specifics are in this file, Codex specifics in codex.py.
 """
 
 from __future__ import annotations
@@ -16,10 +15,12 @@ import os
 import time
 from pathlib import Path
 
+from . import codex
 from .gitutil import parse_ts
 
 # Relative price of each token class, in input-token equivalents. These ratios
-# (cache write 1.25x, cache read 0.1x, output 5x) hold across current Claude models.
+# (cache write 1.25x, cache read 0.1x, output 5x) hold across current Claude models, and are
+# used for Codex too, so that a turn means about the same thing whoever drives.
 WEIGHTS = {"input": 1.0, "cache_write": 1.25, "cache_read": 0.1, "output": 5.0}
 
 
@@ -32,6 +33,10 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
     explicit = os.environ.get("RELAY_TRANSCRIPT")
     if explicit:
         return Path(explicit) if os.path.exists(explicit) else None
+    if os.environ.get("RELAY_AGENT") == "codex":  # set where relay's tools are registered with Codex
+        return codex.find_rollout(repo_top)
+    if os.environ.get("RELAY_AGENT") not in (None, "", "claude"):
+        return None  # an agent whose sessions relay cannot read; whatever is lying around is someone else's
     projects = config_dir() / "projects"
     sid = os.environ.get("RELAY_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
     if sid:
@@ -60,7 +65,7 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
             continue
         if any(n in tail for n in needles):
             return p
-    return None
+    return codex.find_rollout(repo_top)
 
 
 def related_paths(path: Path) -> list[Path]:
@@ -111,6 +116,8 @@ def _result_text(content) -> str:
 def normalize(line: dict) -> list[dict]:
     """One transcript line -> zero or more neutral events."""
     kind = line.get("type")
+    if kind == "response_item":
+        return codex.normalize(line)
     if kind not in ("user", "assistant"):
         return []
     msg = line.get("message")
@@ -154,6 +161,11 @@ def usage_since(paths: list[Path], since_iso: str | None) -> dict:
     calls: dict[str, dict] = {}
     for path in paths:
         lines, _ = read_new(path, 0)
+        if lines and lines[0].get("type") == "session_meta":
+            for key, ts, usage in codex.usage(lines):
+                if not since or parse_ts(ts) >= since:
+                    calls[f"{path}:{key}"] = usage
+            continue
         for line in lines:
             if line.get("type") != "assistant":
                 continue

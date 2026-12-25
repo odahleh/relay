@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
+import sys
 from datetime import datetime, timezone
 
 
 class RelayError(Exception):
     """An error whose message is safe and useful to show to the agent."""
+
+
+SOURCE = "git+https://github.com/odahleh/relay"
+
+
+def relay_cmd() -> str:
+    """How this person types relay: started with uvx, there is no `relay` command to tell them to run."""
+    return f"uvx --from {SOURCE} relay" if re.search(r"[/\\](?:archive|environments|builds)-v\d", sys.prefix) else "relay"
 
 
 def run(args, cwd, check=True, input=None):
