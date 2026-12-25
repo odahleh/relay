@@ -42,7 +42,7 @@ An earlier idea was to store references to commits and regenerate output from gi
 
 ## Round robin
 
-`start(quantum_units=…, teammates=[…])` fixes a rotation and a turn size. Every relay tool reports how far through the quantum the current turn is; once it is reached the agent is told to hand off, and a handoff picks the next person in the rotation. There is no hard cap and no fairness accounting beyond the rotation: a turn ends at the first checkpoint after the quantum.
+`start(quantum_units=…, teammates=[…])` fixes a rotation and a turn size. Every relay tool reports how far through the quantum the current turn is; once it is reached the agent is told to hand off, and a handoff picks the next person in the rotation. There is no hard cap and no fairness accounting beyond the rotation: a turn ends at the first checkpoint after the quantum. If nobody else can take the next turn, because they have not joined or have run out, an unattended agent hands off to a fresh session of the same person.
 
 ## Hands-free pickup
 
@@ -61,7 +61,7 @@ An agent ends a turn with `end`, in one of three ways: `handoff` (pass it on), `
 
 ## Budget
 
-Usage comes from the transcript: every model call at or after the stretch started, including subagents, deduplicated by message id. It is collapsed into units (input ×1, cache write ×1.25, cache read ×0.1, output ×5). At 100% of a turn the agent hands off; with a budget, it is also told to wrap up at 85%.
+Usage comes from the transcript: every model call at or after the stretch started, including subagents, deduplicated by message id. It is collapsed into units at the price list of the model that ran: input ×1, output ×5, cache write ×1.25 (×2 for the one-hour cache, which Claude Code uses), cache read ×0.1 (×0.05 on Opus and Sonnet 5.5 and later, ×0.025 on Fable 5.1 and later). At 100% of a turn the agent hands off; with a budget, it is also told to wrap up at 85%.
 
 ## Knowledge cache
 
