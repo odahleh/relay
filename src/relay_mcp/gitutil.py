@@ -82,8 +82,7 @@ def git_with_hooks(cwd, *args, check=True):
     """git for committing and pushing the person's code, where their own hooks have a say. In an unattended turn, hooks
     that would come out of the branch itself do not: whoever can push to it could have changed them."""
     if _nobody_there or (os.environ.get("RELAY_UNATTENDED") and not os.environ.get("RELAY_FULL")):
-        path = git_config(cwd, "core.hooksPath")
-        if path and not os.path.isabs(os.path.expanduser(path)):
+        if _hooks_from_branch(cwd):
             if args[0] == "push" and _uses_lfs(cwd):  # git-lfs uploads the large files from a hook
                 git(cwd, "lfs", "push", "origin", "HEAD", check=False)
             return git(cwd, *args, check=check)
@@ -104,9 +103,28 @@ def unattended(full: bool):
         _nobody_there = before
 
 
+def _hooks_from_branch(cwd) -> bool:
+    """Whether git would run hooks that are files of the checked-out branch, by whatever path or link it gets to them."""
+    top = os.path.realpath(run(["git", "rev-parse", "--show-toplevel"], cwd).stdout.strip())
+    hooks = os.path.join(str(cwd), run(["git", "rev-parse", "--git-path", "hooks"], cwd).stdout.strip())
+    own = os.path.join(top, ".git") + os.sep
+
+    def inside(path: str) -> bool:
+        real = os.path.realpath(path) + os.sep
+        return real.startswith(top + os.sep) and not real.startswith(own)
+
+    try:
+        return inside(hooks) or any(inside(os.path.join(hooks, name)) for name in os.listdir(hooks))
+    except OSError:
+        return inside(hooks)
+
+
 def _uses_lfs(cwd) -> bool:
     try:
-        return "filter=lfs" in (Path(cwd) / ".gitattributes").read_text(errors="replace") and bool(git_config(cwd, "filter.lfs.process"))
+        path = Path(cwd) / ".gitattributes"
+        if path.is_symlink() or not path.is_file():  # a link could lead to something that never ends
+            return False
+        return "filter=lfs" in path.read_text(errors="replace") and bool(git_config(cwd, "filter.lfs.process"))
     except OSError:
         return False
 
