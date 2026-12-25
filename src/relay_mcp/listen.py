@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import codex
 from .core import MAX_GOAL, Relay, shares
-from .gitutil import RelayError, SELF, git, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group
+from .gitutil import _OWN_WORK, RelayError, SELF, git, note_process, noted_process, now_iso, parse_ts, plain, relay_cmd, stop_group, unattended
 from .store import BRANCH, NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
@@ -241,6 +241,24 @@ def workdir(repo: Repo, branch: str) -> Path:
     if (path / ".gitmodules").exists():
         git(path, "submodule", "update", "-q", "--init", "--recursive", check=False)
     return path
+
+
+def _tip(repo: Repo, branch: str) -> str:
+    return git(repo.top, "rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False).stdout.strip()
+
+
+def _interrupted(repo: Repo, branch: str) -> bool:
+    """My agent's folder still has the branch, so its turn never came to an end. Nobody else can have committed to it since."""
+    path = agent_folder(repo, branch)
+    if not (path / ".git").exists():
+        return False
+    if git(path, "branch", "--show-current", check=False).stdout.strip() == branch:
+        return True
+    for kind in ("rebase-merge", "rebase-apply"):
+        where = git(path, "rev-parse", "--path-format=absolute", "--git-path", f"{kind}/head-name", check=False).stdout.strip()
+        if where and Path(where).exists() and Path(where).read_text().strip() == f"refs/heads/{branch}":
+            return True
+    return False
 
 
 def _has_own_work(repo: Repo, branch: str, state: dict) -> bool:
@@ -531,7 +549,7 @@ def join(repo: Repo, branch: str, me: str) -> bool:
     env = {**os.environ, "GIT_INDEX_FILE": str(index)}
 
     def g(*args, input=None):
-        p = subprocess.run(["git", *args], cwd=str(repo.top), env=env, input=input, capture_output=True, text=True)
+        p = subprocess.run(["git", *_OWN_WORK, *args], cwd=str(repo.top), env=env, input=input, capture_output=True, text=True)
         if p.returncode != 0:
             why = (p.stderr or p.stdout).strip()
             if args[0] == "push" and re.search(r"cannot lock ref|fetch first|non-fast-forward", why):
@@ -572,7 +590,8 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
 
     for branch, state in sorted(remote_states(repo, on_fetch, on_bad).items()):
         try:
-            started += _handle(repo, opts, emit, me, branch, state)
+            with unattended(opts.full):
+                started += _handle(repo, opts, emit, me, branch, state)
         except Exception as e:  # one broken relay must not take the listener, or the other relays, down
             emit("error", branch, f"skipped: {type(e).__name__}: {str(e)[:300]}")
     return started
@@ -589,7 +608,6 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             last = (state.get("handoffs") or [{}])[-1]
             emit("finished", branch, f"finished by @{last.get('from')}." + ("" if state.get("parent") else f" It took {shares(state.get('people') or {})}. {what_now(repo, branch)}"), notes=last.get("notes") or "")
             seen["told_done"] = True
-            seen.pop("session", None)  # what is on that branch from here on is the person's own
             repo.save_local(loc)
             old = agent_folder(repo, branch)
             if (old / ".git").exists() and not git(old, "status", "--porcelain", check=False).stdout.strip():
@@ -645,7 +663,9 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                 info["told_shared"] = True
                 repo.save_local(loc)
             return 0
-        if not (info.get("session") and info.get("relay") == state.get("created_at")) and _has_own_work(repo, branch, state):  # before my agent has ever worked on it
+        # Where my agent left the branch, there is nothing of this person's on it. Anywhere else there could be.
+        left_there = info.get("tip") and info["tip"] == _tip(repo, branch)
+        if not resume and not left_there and not _interrupted(repo, branch) and _has_own_work(repo, branch, state):
             if info.get("told_own_work") != state.get("stretch"):
                 emit("skipped", branch, f"{reason}, but your local `{branch}` has commits you never pushed, and the agent would push them. Push them yourself (or move them to another branch), and the agent starts by itself.")
                 info["told_own_work"] = state.get("stretch")
@@ -709,7 +729,8 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                         relay.pickup(force=takeover)
                     relay.park(
                         "The unattended agent ran repeatedly without making progress, so it was stopped. "
-                        "A human should take a look. Reply here to let the relay continue."
+                        "A human should take a look. Reply here to let the relay continue.",
+                        by_listener=True,
                     )
                 loc = repo.local()
                 loc.setdefault("listen", {})[branch] = {**info, "gave_up": True}
@@ -722,7 +743,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     if not resume:
         if not dedicated(wd):  # it was clean just now, so whatever is found there afterwards is the agent's
             info["agent_ran_here"] = True
-        info.update(session=str(uuid.uuid4()), relay=state.get("created_at"), stretch=state.get("stretch", 0) + (0 if mine else 1))
+        info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
     repo.save_local(loc)
     log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
     emit("started", branch, f"{reason}: your agent is working (log: {_near(repo, log_path)})", reason=reason, log=str(log_path), path=str(wd))
@@ -739,7 +760,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         f.seek(log_from)
         output = f.read()
     loc = repo.local()
-    loc.setdefault("listen", {}).setdefault(branch, {}).update(failed=code != 0, tries=info.get("tries", 0) + 1)
+    loc.setdefault("listen", {}).setdefault(branch, {}).update(failed=code != 0, tries=info.get("tries", 0) + 1, tip=_tip(repo, branch))
     info.update(loc["listen"][branch])
     repo.save_local(loc)
     if opts.full and UNTRUSTED in output and not info.get("warned_trust"):

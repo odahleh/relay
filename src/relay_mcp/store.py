@@ -307,6 +307,7 @@ class Store:
         if has_local:
             git_log(r.top, "worktree", "add", "-q", self.wt, self.lb)
         elif has_remote:
+            self._refuse_attributes()
             git_log(r.top, "worktree", "add", "-q", "-b", self.lb, self.wt, f"origin/{self.lb}")
         elif create:
             git_log(r.top, "worktree", "add", "-q", "--detach", "--no-checkout", self.wt)
@@ -348,6 +349,7 @@ class Store:
                 git_log(self.wt, "push", "-q", "origin", ref, check=False)
                 git_log(self.repo.top, "fetch", "-q", "origin", f"+refs/heads/{self.lb}:{self._remote_ref}", check=False)
             return
+        self._refuse_attributes()
         p = git_log(self.wt, "rebase", "-q", "--autostash", self._remote_ref, check=False)
         if p.returncode != 0:
             # Someone else changed the relay at the same moment and got there first. Their version
@@ -405,6 +407,12 @@ class Store:
             return checked(json.loads(text))
         except (ValueError, RecursionError) as e:
             raise RelayError(f"This relay's log cannot be used: {str(e)[:200]}.") from e
+
+    def _refuse_attributes(self) -> None:
+        """Git before 2.41 cannot be told to leave .gitattributes alone, and they can name a program from git's settings."""
+        p = git_log(self.repo.top, "ls-tree", "-r", "--name-only", self._remote_ref, check=False)
+        if any(line.rpartition("/")[2].lower() == ".gitattributes" for line in p.stdout.splitlines()):
+            raise RelayError("This relay's log cannot be used: it contains .gitattributes, which relay never writes.")
 
     def refuse_links(self) -> None:
         """Relay never writes a symlink here. One that somebody pushed could point at any file on this machine."""
