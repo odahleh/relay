@@ -58,7 +58,7 @@ or the user wants to pass it on. Notes: what is done and the next step.
 - outcome "finished": when the goal is fully met. Notes: a summary.
 - outcome "needs_human": when you cannot proceed without a human decision. Notes: the question.
 
-Units are input-token equivalents (input x1, cache write x1.25, cache read x0.1, output x5).
+Units are input-token equivalents, weighted by price.
 """
 
 UNATTENDED = bool(os.environ.get("RELAY_UNATTENDED"))  # started by a listener for one turn: it never starts a relay

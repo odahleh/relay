@@ -159,7 +159,7 @@ Only relay members (people who have driven, plus `teammates`) can steer; message
 
 ## Budgets and units
 
-A budget is in **units**: input-token equivalents, weighted by price (input ×1, cache write ×1.25, cache read ×0.1, output ×5). Relay reads real usage from the session transcript. To get a feel for the scale, run `relay measure` on a past session: it prints what that session cost in units.
+A budget is in **units**: input-token equivalents, weighted by the price list of the model that ran (input ×1, output ×5, cache write ×1.25 or ×2 for the one-hour cache, cache read ×0.025 to ×0.1). Relay reads real usage from the session transcript. To get a feel for the scale, run `relay measure` on a past session: it prints what that session cost in units.
 
 Units do not map exactly onto a subscription's weekly limit, which providers do not expose in tokens. Pick a number, watch `relay status`, adjust.
 

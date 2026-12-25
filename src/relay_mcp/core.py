@@ -145,7 +145,7 @@ class Relay:
             frac = minutes / allowed
             line = f"Turn: {minutes:.0f} of {allowed:.0f} minutes (this agent's token usage is not readable)."
             if frac >= 1 and self._next_in_rotation(state):
-                line += " QUANTUM REACHED: call end(outcome='handoff') now so the next person's agent takes over."
+                line += " QUANTUM REACHED: call end(outcome='handoff') now so the next agent takes over."
             return line, frac
         if spent is None:
             return "Budget: not tracked (no session transcript found for this agent).", None
@@ -158,7 +158,7 @@ class Relay:
             if frac >= 1 and not self._next_in_rotation(state):
                 line += " The turn is used up, but nobody else has joined this relay yet: keep working. You will be told when someone can take over."
             elif frac >= 1:
-                line += " QUANTUM REACHED: call end(outcome='handoff') now so the next person's agent takes over."
+                line += " QUANTUM REACHED: call end(outcome='handoff') now so the next agent takes over."
             parts.append(line)
         budget = state["people"].get(self.me, {}).get("budget")
         if budget:
@@ -181,14 +181,20 @@ class Relay:
 
     def _next_in_rotation(self, state: dict) -> str | None:
         rot = state.get("rotation") or []
-        if len(rot) < 2:
-            return None
         i = rot.index(self.me) if self.me in rot else -1
         order = [p for p in (rot[(i + k) % len(rot)] for k in range(1, len(rot) + 1)) if p != self.me]
-        # Skip people who are out of budget for now; if everyone is, the one back soonest.
-        back = {p: parse_ts(state.get("out", {}).get(p) or "").timestamp() for p in order}
+        # Skip people who are out of budget for now.
+        back = {p: parse_ts(state.get("out", {}).get(p) or "").timestamp() for p in [*order, self.me]}
         live = [p for p in order if back[p] <= time.time()]
-        return live[0] if live else min(order, key=back.get)
+        if live:
+            return live[0]
+        # Nobody else can take it. A listener starts this person's next turn in a fresh session, which costs less
+        # than carrying a long one on, and does not leave the task waiting for someone who has run out.
+        me = state["people"].get(self.me, {})
+        spent_out = me.get("budget") and (self.spent()[0] or 0) >= me["budget"]
+        if os.environ.get("RELAY_UNATTENDED") and self.me in rot and back[self.me] <= time.time() and not spent_out:
+            return self.me
+        return min(order, key=back.get) if order else None
 
     # -- thread -------------------------------------------------------------
     def _thread(self, state: dict):
@@ -809,6 +815,8 @@ class Relay:
                 *[f"- {w}" for w in warnings],
                 "Fix that and call end again. If you cannot, call end with outcome='needs_human' and explain.",
             ])
+        if nxt == self.me and state.get("open") and os.environ.get("RELAY_UNATTENDED"):
+            nxt = None  # leave the seat open: this person's listener takes it, unless someone new gets there first
         if nxt:
             known = [*state["members"], *(state.get("rotation") or [])]
             nxt = next((k for k in known if k.lower() == nxt.lower()), nxt)

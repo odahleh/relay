@@ -10,6 +10,11 @@
 
 - Dead ends are kept: agents report what they tried and why it failed, and every later agent is shown the whole list, not only the last person's notes. `relay status` shows it too.
 
+From measuring handoffs.
+
+- Units follow the price list of the model that ran. Before, reading the cache was counted at two to four times its price on current models, and Claude Code's one-hour cache writes at about 60% of theirs.
+- When nobody else can take the next turn, an unattended agent hands off to a fresh session of the same person, instead of carrying one long session on or waiting for someone who has run out.
+
 From a simulator that ran hundreds of random relays and killed processes halfway.
 
 - A relay command that is killed halfway leaves nothing behind, and only one runs at a time in a clone. Before, that could stop a machine from ever taking a turn again.

@@ -19,10 +19,11 @@ from pathlib import Path
 from . import codex
 from .gitutil import parse_ts
 
-# Relative price of each token class, in input-token equivalents. These ratios
-# (cache write 1.25x, cache read 0.1x, output 5x) hold across current Claude models, and are
-# used for Codex too, so that a turn means about the same thing whoever drives.
-WEIGHTS = {"input": 1.0, "cache_write": 1.25, "cache_read": 0.1, "output": 5.0}
+# Relative price of each token class, in input-token equivalents, from Anthropic's price list. Used for
+# Codex too, so that a turn means about the same thing whoever drives.
+WEIGHTS = {"input": 1.0, "cache_write": 1.25, "cache_write_1h": 2.0, "cache_read": 0.1, "output": 5.0}
+# Newer models charge less for reading the cache; everything else is the same.
+CHEAP_READS = ((re.compile(r"(?:fable|mythos)-5-[1-9]"), 0.025), (re.compile(r"(?:opus|sonnet)-5-[5-9]"), 0.05))
 
 
 RELAY_COMMAND = re.compile(r"\brelay\S*\s+(?:start|pickup|checkpoint|end|recall)\b")
@@ -208,17 +209,27 @@ def usage_since(paths: list[Path], since_iso: str | None) -> dict:
                 continue
             if since and parse_ts(line.get("timestamp", "")) < since:
                 continue
-            calls[msg.get("id") or line.get("uuid") or str(len(calls))] = usage
+            calls[msg.get("id") or line.get("uuid") or str(len(calls))] = {**usage, "model": msg.get("model")}
     total = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "calls": len(calls)}
+    cost = 0.0
     for u in calls.values():
         total["input"] += int(u.get("input_tokens") or 0)
         total["cache_write"] += int(u.get("cache_creation_input_tokens") or 0)
         total["cache_read"] += int(u.get("cache_read_input_tokens") or 0)
         total["output"] += int(u.get("output_tokens") or 0)
-    total["units"] = units(total)
+        cost += units(u)
+    total["units"] = round(cost)
     return total
 
 
-def units(usage: dict) -> int:
-    """Collapse a usage breakdown into input-token equivalents."""
-    return round(sum(usage.get(k, 0) * w for k, w in WEIGHTS.items()))
+def units(u: dict) -> float:
+    """One model call as input-token equivalents, at the prices of the model that made it."""
+    n = {k: int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")}
+    by_ttl = u.get("cache_creation")
+    hour = int(by_ttl.get("ephemeral_1h_input_tokens") or 0) if isinstance(by_ttl, dict) else 0
+    hour = min(hour, n["cache_creation_input_tokens"])
+    read = next((w for pattern, w in CHEAP_READS if pattern.search(str(u.get("model") or ""))), WEIGHTS["cache_read"])
+    return (
+        n["input_tokens"] * WEIGHTS["input"] + n["output_tokens"] * WEIGHTS["output"] + n["cache_read_input_tokens"] * read
+        + hour * WEIGHTS["cache_write_1h"] + (n["cache_creation_input_tokens"] - hour) * WEIGHTS["cache_write"]
+    )
