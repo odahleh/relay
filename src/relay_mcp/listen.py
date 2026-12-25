@@ -192,6 +192,13 @@ def my_turn(state: dict, me: str, now: float, grace: int, stale: int = 1800) -> 
     return None
 
 
+def agent_folder(repo: Repo, branch: str) -> Path:
+    # Outside .git: agents (rightly) refuse to edit files that live under it.
+    home = Path(os.environ.get("RELAY_HOME") or Path.home() / ".relay")
+    tag = hashlib.sha1(str(repo.common).encode()).hexdigest()[:8]
+    return home / "work" / f"{repo.top.name}-{tag}" / safe_name(branch)
+
+
 def workdir(repo: Repo, branch: str) -> Path:
     """Where the agent runs: wherever the branch is checked out, else a dedicated worktree."""
     current, found = None, None
@@ -202,10 +209,7 @@ def workdir(repo: Repo, branch: str) -> Path:
             found = current
     if found:
         return Path(found)
-    # Outside .git: agents (rightly) refuse to edit files that live under it.
-    home = Path(os.environ.get("RELAY_HOME") or Path.home() / ".relay")
-    tag = hashlib.sha1(str(repo.common).encode()).hexdigest()[:8]
-    path = home / "work" / f"{repo.top.name}-{tag}" / safe_name(branch)
+    path = agent_folder(repo, branch)
     git(repo.top, "worktree", "prune", check=False)
     if (path / ".git").exists():  # set aside after my last turn, with whatever was installed in it
         git(path, "switch", "-q", branch)
@@ -269,10 +273,20 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
     elif not custom and opts.agent not in AGENTS:
         cmd = custom_command(opts.agent, prompt)
     elif not custom:
+        if not opts.full and opts.permission_mode == "acceptEdits":
+            only = ", ".join(f"`{c}`" for c in opts.allow)
+            prompt += (
+                "\n\nCommands: you can read files and search with the shell"
+                + (f", and run {only}. Any other command may be refused" if only else ", but commands that run code may be refused")
+                + ". Change files with Edit and Write, not with scripts, redirects or sed -i. If a command is refused, do not try variants of it."
+            )
         server["alwaysLoad"] = True  # or the agent spends its first call looking the relay tools up
         cmd = ["claude", "-p", prompt, "--mcp-config", json.dumps({"mcpServers": {"relay": server}})]
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
         cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay", *(f"Bash({c}:*)" for c in opts.allow)]
+        # Turns are measured when the agent calls relay. This tells one that has not called for a long time.
+        hook = {"type": "command", "command": f"{shlex.quote(sys.executable)} -m relay_mcp.cli hook", "timeout": 20}
+        cmd += ["--settings", json.dumps({"hooks": {"PostToolUse": [{"hooks": [hook]}]}})]
         if not opts.full:
             # Every tool description is paid for on a cold pickup, and again (cached) on every call after it.
             cmd += ["--strict-mcp-config", "--tools", CORE_TOOLS]
@@ -472,6 +486,9 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             emit("finished", branch, f"finished by @{last.get('from')}. The code is on `{branch}`.", notes=last.get("notes") or "")
             seen["told_done"] = True
             repo.save_local(loc)
+            old = agent_folder(repo, branch)
+            if (old / ".git").exists() and not git(old, "status", "--porcelain", check=False).stdout.strip():
+                git(repo.top, "worktree", "remove", "--force", old, check=False)
         return 0
     info = loc.setdefault("listen", {}).setdefault(branch, {})
     mine = state.get("driver") == me
@@ -571,7 +588,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         info.update(session=str(uuid.uuid4()), stretch=state.get("stretch", 0) + (0 if mine else 1))
     repo.save_local(loc)
     log_path = repo.relay_dir / "listen" / (safe_name(branch) + ".log")
-    emit("started", branch, f"{reason}: starting an agent as @{me} in {wd} (log: {log_path})", reason=reason, log=str(log_path))
+    emit("started", branch, f"{reason}: your agent is working (log: {_near(repo, log_path)})", reason=reason, log=str(log_path), path=str(wd))
     if opts.setup and not resume and dedicated(wd):
         wrong = prepare(repo, wd, opts, log_path)
         if wrong:
@@ -650,6 +667,14 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         why = f": {last_line(output)}" if code and last_line(output) else ""
         emit("exited", branch, f"agent exited ({code}){why}; relay is {status_after}, {who}", exit_code=code)
     return 1
+
+
+def _near(repo: Repo, path: Path) -> str:
+    """A path as short as it can be for someone who is in their project."""
+    try:
+        return str(path.relative_to(repo.top))
+    except ValueError:
+        return str(path)
 
 
 def how_to_answer(state: dict) -> str:

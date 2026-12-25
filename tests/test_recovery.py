@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import time
 
 import pytest
 
@@ -10,7 +12,7 @@ from relay_mcp.core import Relay
 from relay_mcp.gitutil import RelayError, note_process, noted_process
 from relay_mcp.store import Repo, safe_name
 from test_listen import listen_as, start_round_robin, state_of
-from test_relay import Transcript, sh, world  # noqa: F401  (world is a fixture)
+from test_relay import USAGE, Transcript, sh, world  # noqa: F401  (world is a fixture)
 
 RR = "feature/rr"
 
@@ -263,3 +265,37 @@ def test_a_human_is_asked_once_everyones_agent_fails(world, monkeypatch):
             for _ in range(3):
                 listen_as(world, monkeypatch, who, "crash", cooldown=0)
     assert state_of(world)["status"] == "parked"
+
+
+def test_a_message_that_arrives_just_before_the_end_is_read(world):
+    start_round_robin(world)
+    sh(world.b, "git", "fetch", "-q")
+    sh(world.b, "git", "switch", "-q", RR)
+    world.as_("bob").pickup()
+    world.as_("alice").say("STOP: do it in a new file instead")
+    out = world.as_("bob").finish("done")
+    assert out.startswith("NOT ENDED") and "in a new file" in out and state_of(world)["driver"] == "bob"
+    assert "Relay finished" in world.as_("bob").finish("done, in a new file")
+
+
+def test_the_hook_speaks_up_only_when_the_turn_is_used_up(world, monkeypatch, capsys):
+    import io
+
+    from relay_mcp import cli
+
+    sh(world.a, "git", "switch", "-q", "-c", "feature/h")
+    t = Transcript(world.tmp / "a.jsonl")
+    world.as_("alice", t).start("x", teammates=["bob"], quantum_units=3700)
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+
+    def hook():
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"cwd": str(world.a)})))
+        monkeypatch.setattr("time.time", lambda now=time.time() + 60 * next(minutes): now)
+        cli.main(["hook"])
+        return capsys.readouterr().out
+
+    minutes = iter(range(1, 9))
+    t.say("worked", USAGE)  # 91%
+    assert hook() == ""
+    t.say("worked", USAGE)
+    assert "used up" in hook() and hook() == ""

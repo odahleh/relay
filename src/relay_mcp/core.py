@@ -744,6 +744,8 @@ class Relay:
         self.store.save(state)
         self._commit(f"relay: checkpoint {cp['n']} by {self.me}", warnings)
         out = [f"Checkpoint {cp['n']} saved: code at {cp['code_sha'][:7]}, {cp['events']} new events logged.", budget_line]
+        if os.environ.get("RELAY_UNATTENDED") and frac is not None and frac < 1:
+            out.append("You are still driving: go on with the next step. Only call end when the whole goal is met.")
         if inbox:
             out.append(inbox)
         return "\n".join(out + [f"Warning: {w}" for w in warnings])
@@ -821,7 +823,7 @@ class Relay:
         lb = self._lb()
         if os.environ.get("RELAY_UNATTENDED") and state.get("quantum") and not lb.get("early"):
             frac = self.budget_status(state)[1]
-            if frac is not None and frac < 0.6:  # every handoff costs the next agent a read-in, so do not spend one early
+            if frac is not None and frac < 0.85:  # every handoff costs the next agent a read-in, so do not spend one early
                 lb["early"] = True
                 self._save_local()
                 return (
@@ -836,6 +838,14 @@ class Relay:
     def finish(self, summary: str) -> str:
         state = self._load()
         self._require_driver(state)
+        inbox = self._inbox(state)
+        if "|" in inbox:  # nobody drives after this, so nobody would ever read it
+            self.store.save(state)
+            self._commit(f"relay: messages read by {self.me}", [])
+            return (
+                "NOT ENDED: a message came in that you have not seen, and you are still driving. "
+                f"Do what it asks, or if it changes nothing, call end again.\n{inbox}"
+            )
         return self._release(state, "finish", summary, None, "Finished: " + _short(clean(summary, MAX_NOTES), 80))
 
     def park(self, question: str) -> str:
