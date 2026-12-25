@@ -107,7 +107,7 @@ def _hook() -> int:
 def _agent_command(args) -> str:
     from .core import Relay
 
-    if not os.environ.get("RELAY_AGENT") and not os.environ.get("CLAUDE_CODE_SESSION_ID"):
+    if not os.environ.get("RELAY_AGENT") and not os.environ.get("CLAUDE_CODE_SESSION_ID") and not os.environ.get("CLAUDECODE"):
         os.environ["RELAY_AGENT"] = "other"  # nothing says whose session this is, so never guess one to log
     relay = Relay()
     notes = getattr(args, "notes", "")
@@ -209,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
 
         from .listen import Options, kick_off, listen
 
+        if args.agent and args.agent.startswith(("./", "../")):  # it runs in another folder than this one
+            args.agent = os.path.abspath(args.agent.split()[0]) + args.agent[len(args.agent.split()[0]):]
         opts = Options(
             args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.agent_args),
             stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only, full=args.full, agent=args.agent or "claude", allow=args.allow,

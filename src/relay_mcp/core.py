@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .gitutil import RelayError, git, now_iso, parse_ts
 from .scrub import scrub
-from .store import Repo, Store, own_case, render, safe_name
+from .store import NAME, own_case, render, Repo, safe_name, Store
 from .thread import GitHubThread, LocalThread, flush_outbox, parse_thread_arg
 from .transcript import find_transcript, normalize, read_new, related_paths, usage_since
 
@@ -43,6 +43,20 @@ def clean(text: str | None, limit: int) -> str:
 
 
 UNITS_PER_MINUTE = 40_000  # for agents whose usage cannot be read: a default turn is 10 minutes
+
+
+_names: dict[str, str] = {}
+
+
+def own_thread(top, repo) -> bool:
+    """Updates are posted with this person's login, so only ever in the repository they are working in."""
+    key = str(top)
+    if key not in _names:
+        try:
+            _names[key] = GitHubThread.repo_name(top)
+        except RelayError:
+            _names[key] = ""
+    return isinstance(repo, str) and bool(repo) and repo.lower() == _names[key].lower()
 
 
 def _short(text: str, limit: int) -> str:
@@ -170,8 +184,8 @@ class Relay:
     # -- thread -------------------------------------------------------------
     def _thread(self, state: dict):
         t = state.get("thread") or {"kind": "local"}
-        if t.get("kind") == "github":
-            return GitHubThread(self.repo.top, t["repo"], t["number"], t.get("url", ""))
+        if t.get("kind") == "github" and own_thread(self.repo.top, t.get("repo")) and str(t.get("number")).isdigit():
+            return GitHubThread(self.repo.top, t["repo"], int(t["number"]), str(t.get("url") or ""))
         return LocalThread(self.store)
 
     def _post(self, state: dict, body: str, warnings: list[str]) -> None:
@@ -305,6 +319,12 @@ class Relay:
                         state["members"].append(who)
         return state
 
+    @staticmethod
+    def _check_names(names) -> None:
+        for n in names:
+            if not NAME.fullmatch(n):
+                raise RelayError(f"`{n[:60]}` is not a GitHub login. Nothing was changed.")
+
     # -- operations ---------------------------------------------------------
     def start(self, goal, budget_units=None, thread="local", teammates=None, include_prior_session=False, quantum_units=None) -> str:
         r = self.repo
@@ -317,13 +337,22 @@ class Relay:
             raise RelayError("quantum_units must not be negative. Omit it for the default turn size; 0 means manual handoffs only.")
         if not r.head():
             raise RelayError("This repository has no commits yet. Commit something first, then start the relay.")
+        if budget_units is not None and budget_units <= 0:
+            raise RelayError("budget_units must be a positive number of units (or omit it for no budget).")
+        kind, number = parse_thread_arg(thread)
+        others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
+        self._check_names(others)
         made_branch = None
         if r.is_default_branch():
             # A relay commits checkpoints to its branch, so it never runs on the default one: make a branch for it.
             slug = re.sub(r"[^a-z0-9]+", "-", goal.lower()).strip("-")[:40].strip("-") or "task"
             made_branch = f"relay/{slug}"
             n = 1
-            while git(r.top, "rev-parse", "-q", "--verify", f"refs/heads/{made_branch}", check=False).returncode == 0:
+            heads = git(r.top, "ls-remote", "--heads", "origin", check=False).stdout.split() if r.has_remote else []
+            while (
+                git(r.top, "rev-parse", "-q", "--verify", f"refs/heads/{made_branch}", check=False).returncode == 0
+                or f"refs/heads/{made_branch}" in heads or f"refs/heads/relay-log/{made_branch}" in heads
+            ):
                 n += 1
                 made_branch = f"relay/{slug}-{n}"
             git(r.top, "switch", "-q", "-c", made_branch)
@@ -331,14 +360,10 @@ class Relay:
             r = self.repo
         if quantum_units is None:
             quantum_units = DEFAULT_QUANTUM
-        if budget_units is not None and budget_units <= 0:
-            raise RelayError("budget_units must be a positive number of units (or omit it for no budget).")
-        kind, number = parse_thread_arg(thread)
         self.store.ensure(create=True)
         self.store.sync()
         if self.store.load():
             raise RelayError("A relay already exists on this branch. Call `pickup` to join it.")
-        others = [t.strip().lstrip("@") for t in (teammates or []) if t.strip() and t.strip().lstrip("@") != self.me]
         rotation = [self.me, *dict.fromkeys(others)]
         is_open = not others  # nobody named: whoever runs `relay up` in this repository joins the rotation
         members = sorted(rotation)
@@ -401,6 +426,11 @@ class Relay:
                 f"@{driver} is driving this relay (since {state.get('driver_since', '?')}). "
                 + ("Someone got there first: stop now, without calling any other relay tool." if os.environ.get("RELAY_UNATTENDED")
                    else "Ask them to hand off. If they are unreachable, call pickup with force=true.")
+            )
+        if driver == self.me and not force and os.environ.get("RELAY_UNATTENDED") and state.get("driver_session", "") not in ("", os.environ.get("RELAY_SESSION_ID")):
+            raise RelayError(
+                f"Another session of @{self.me} already has this turn, here or on another machine. "
+                "Someone got there first: stop now, without calling any other relay tool."
             )
         expected = os.environ.get("RELAY_EXPECT")
         if force and expected and driver != self.me and expected != f"{driver or ''}:{state['stretch']}":
@@ -484,7 +514,7 @@ class Relay:
         """The files the relay has worked on, so the next agent does not spend calls finding them."""
         if not state.get("base_sha"):
             return ""
-        p = git(self.repo.top, "diff", "--name-only", "-z", "--diff-filter=d", state["base_sha"], "HEAD", check=False)
+        p = git(self.repo.top, "diff", "--name-only", "-z", "--diff-filter=d", state["base_sha"], "HEAD", "--", check=False)
         names = [n for n in p.stdout.split("\0") if n] if p.returncode == 0 else []
         rows = []
         for n in names[:40]:
@@ -549,7 +579,9 @@ class Relay:
         used = 0
         for stretch, _, ev in reversed(events):
             line = render(stretch, ev)
-            if used + len(line) > allowance:
+            if not picked and len(line) > allowance > 0:
+                line = line[:allowance] + "…"  # one huge event must not hide the trail altogether
+            if used + len(line) > allowance + 1:
                 break
             picked.append(line)
             used += len(line) + 1
@@ -724,6 +756,7 @@ class Relay:
         state = self._load()
         self._require_driver(state)
         nxt = (next_person or "").strip().lstrip("@") or self._next_in_rotation(state)
+        self._check_names([nxt] if nxt else [])
         # The summary names the commit, so say what the turn did: the first sentence of the notes.
         first = re.split(r"(?<=[.!?])\s|\n", clean(notes, MAX_NOTES).strip(), maxsplit=1)[0]
         return self._release(state, "handoff", notes, nxt, summary or first or "Handoff")

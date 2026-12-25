@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Works with Codex (`relay up --agent codex`) and with any agent that has a shell (`relay up --agent "<command>"`), alongside Claude Code in the same relay.
+- `relay up "<goal>"` sets up and starts a relay in one command. `--allow "npm test"` lets unattended Claude Code agents run a command.
+
+From an outside review before the first public release.
+
+- Only the session of the agent that is calling is ever logged. Before, an agent relay did not know could cause another recent session in the same folder to be logged.
+- Everything read from the shared log is checked first, so a bad `state.json` can no longer reach git options, file names or notifications, post to another repository, or stop other relays.
+- `relay up "<goal>"` reports a relay that could not reach `origin`, and takes it back. `relay up` checks that you can commit and push.
+- Secrets are also redacted inside commands, written files and numbered file reads.
+- Stopping an agent stops everything it started, and one login on two machines runs one agent per turn.
+- A relay with the same words as a teammate's gets its own branch, and default branches with other names than `main` are recognised.
+
 From a simulated team run with live agents.
 
 - `relay up`: one command that checks git, the remote, your name and Claude Code, adds the MCP server, and listens.

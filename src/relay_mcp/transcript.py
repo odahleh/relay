@@ -35,8 +35,8 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
         return Path(explicit) if os.path.exists(explicit) else None
     if os.environ.get("RELAY_AGENT") == "codex":  # set where relay's tools are registered with Codex
         return codex.find_rollout(repo_top)
-    if os.environ.get("RELAY_AGENT") not in (None, "", "claude"):
-        return None  # an agent whose sessions relay cannot read; whatever is lying around is someone else's
+    if os.environ.get("RELAY_AGENT") != "claude" and not os.environ.get("CLAUDECODE") and not os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return None  # not an agent whose sessions relay can read; whatever is lying around is someone else's
     projects = config_dir() / "projects"
     sid = os.environ.get("RELAY_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
     if sid:
@@ -47,7 +47,8 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
     if hinted and os.path.exists(hinted) and now - os.path.getmtime(hinted) < 1800:
         return Path(hinted)
     # Fallback: the most recently written transcript that was working in this repo.
-    needles = {f'"cwd":"{repo_top}', f'"cwd":"{os.path.realpath(repo_top)}'}
+    tops = {json.dumps(str(t), ensure_ascii=False)[1:-1] for t in (repo_top, os.path.realpath(repo_top))}
+    needles = [f'"cwd":"{t}{end}' for t in tops for end in ('"', "/", "\\\\")]  # not /x/app-two when asked for /x/app
     recent = []
     for p in projects.glob("*/*.jsonl"):
         try:
@@ -65,7 +66,7 @@ def find_transcript(repo_top: Path, hinted: str | None = None) -> Path | None:
             continue
         if any(n in tail for n in needles):
             return p
-    return codex.find_rollout(repo_top)
+    return None
 
 
 def related_paths(path: Path) -> list[Path]:

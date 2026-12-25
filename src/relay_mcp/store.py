@@ -52,6 +52,42 @@ def _merge(base: dict, mine: dict, theirs: dict) -> dict:
     return out
 
 
+NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]{0,99}")
+SHA = re.compile(r"[0-9a-f]{7,64}")
+
+
+def checked(state) -> dict:
+    """state.json as written by anyone who can push. ValueError unless it is what relay itself would write,
+    because these values end up in git commands, file names and notifications."""
+
+    def need(good: bool, what: str) -> None:
+        if not good:
+            raise ValueError(f"the relay's state.json has a bad {what}")
+
+    name = lambda x: isinstance(x, str) and bool(NAME.fullmatch(x))  # noqa: E731
+    sha = lambda x: not x or (isinstance(x, str) and bool(SHA.fullmatch(x)))  # noqa: E731
+    need(isinstance(state, dict), "format")
+    for k in ("driver", "next"):
+        need(state.get(k) is None or name(state[k]), k)
+    for k in ("members", "rotation"):
+        need(isinstance(state.get(k) or [], list) and all(name(x) for x in state.get(k) or []), k)
+    for k in ("people", "out"):
+        need(isinstance(state.get(k) or {}, dict) and all(name(x) for x in state.get(k) or {}), k)
+    need(all(isinstance(v, dict) for v in (state.get("people") or {}).values()), "people")
+    for k in ("goal", "branch"):
+        need(isinstance(state.get(k, ""), str), k)
+    need(isinstance(state.get("stretch", 0), int) and isinstance(state.get("quantum") or 0, (int, float)), "stretch or quantum")
+    need(sha(state.get("base_sha")), "base_sha")
+    for k in ("checkpoints", "handoffs"):
+        need(isinstance(state.get(k) or [], list) and all(isinstance(x, dict) for x in state.get(k) or []), k)
+    for c in state.get("checkpoints") or []:
+        need(sha(c.get("code_sha")) and name(c.get("driver") or "x"), "checkpoint")
+    for h in state.get("handoffs") or []:
+        need(name(h.get("from") or "x") and name(h.get("to") or "x") and isinstance(h.get("notes") or "", str), "handoff")
+    need(isinstance(state.get("thread") or {}, dict), "thread")
+    return state
+
+
 def own_case(state: dict, me: str) -> dict:
     """GitHub names ignore case: if the relay knows me as @bob and I am @Bob, use my spelling."""
     fix = lambda x: me if isinstance(x, str) and x.lower() == me.lower() else x  # noqa: E731
@@ -141,7 +177,7 @@ class Repo:
             name = p.stdout.strip()
         if not name:
             name = git(self.top, "config", "user.name", check=False).stdout.strip()
-        name = re.sub(r"[^A-Za-z0-9_.\-]+", "-", name).strip("-") or os.environ.get("USER", "someone")
+        name = re.sub(r"[^A-Za-z0-9_.\-]+", "-", name).strip("-") or re.sub(r"[^A-Za-z0-9_.\-]+", "-", os.environ.get("USER", "")).strip("-") or "someone"
         loc["me"] = name
         self.save_local(loc)
         return name
@@ -151,6 +187,11 @@ class Repo:
         p = git(self.top, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
         if p.returncode == 0:
             return self.branch == p.stdout.strip().split("/", 1)[-1]
+        if self.has_remote:  # origin/HEAD is only there after a clone
+            p = git(self.top, "ls-remote", "--symref", "origin", "HEAD", check=False)
+            m = re.match(r"ref: refs/heads/(\S+)\tHEAD", p.stdout)
+            if p.returncode == 0 and m:
+                return self.branch == m.group(1)
         return self.branch in ("main", "master")
 
     def dirty(self) -> bool:
@@ -165,6 +206,16 @@ def _shared(text: str) -> str:
     """Text on its way into the shared log: no secrets, and no home folder (it names the person's account)."""
     home = str(Path.home())
     return scrub(text).replace(home, "~") if len(home) > 1 else scrub(text)
+
+
+def _shared_values(value):
+    if isinstance(value, str):
+        return _shared(value)
+    if isinstance(value, dict):
+        return {k: _shared_values(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_shared_values(v) for v in value]
+    return value
 
 
 def _has(tool: str) -> bool:
@@ -307,9 +358,13 @@ class Store:
     # -- state --------------------------------------------------------------
     def load(self) -> dict | None:
         try:
-            return json.loads((self.wt / "state.json").read_text())
-        except (OSError, ValueError):
+            text = (self.wt / "state.json").read_text()
+        except OSError:
             return None
+        try:
+            return checked(json.loads(text))
+        except ValueError as e:
+            raise RelayError(f"This relay's log cannot be used: {str(e)[:200]}.") from e
 
     def save(self, state: dict) -> None:
         (self.wt / "state.json").write_text(json.dumps(state, indent=2) + "\n")
@@ -357,7 +412,8 @@ class Store:
             for ev in events:
                 out = {"i": index, "ts": ev.get("ts", ""), "kind": ev["kind"]}
                 if ev["kind"] == "tool_use":
-                    raw_input = _shared(json.dumps(ev.get("input", {}), ensure_ascii=False))
+                    # Each value by itself first: inside JSON, line breaks are escaped and hide `SECRET=` lines.
+                    raw_input = _shared(json.dumps(_shared_values(ev.get("input", {})), ensure_ascii=False))
                     raw += len(raw_input)
                     out["tool"] = ev.get("tool", "")
                     out["id"] = ev.get("id", "")

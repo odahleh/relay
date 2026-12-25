@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 
 
@@ -59,6 +61,21 @@ def noted_process(path) -> int:
     except (OSError, ValueError):
         return 0
     return pid if not started.strip() or _started(pid) == started.strip() else 0
+
+
+def stop_group(pid: int) -> None:
+    """Stop an agent and everything it started: many are launched through a wrapper that would die alone."""
+    try:
+        if os.getpgid(pid) != pid:
+            os.kill(pid, signal.SIGTERM)
+            return
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(30):
+            time.sleep(0.1)
+            os.killpg(pid, 0)
+        os.killpg(pid, signal.SIGKILL)
+    except (OSError, AttributeError):  # already gone, or Windows, where the caller stops the process itself
+        pass
 
 
 def now_iso() -> str:

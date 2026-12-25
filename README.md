@@ -6,8 +6,8 @@
 </picture>
 
 <p>
-  <b>One coding-agent task, passed around your team's accounts.</b><br>
-  Each account runs it for a turn, then the next continues with the full history.
+  <b>Pool your team's coding agents into one task.</b><br>
+  Your agent works a turn on your account, a teammate's picks up on theirs with the full history, and so on until it's done.
 </p>
 
 <p>
@@ -28,17 +28,27 @@
 uvx --from git+https://github.com/odahleh/relay relay up
 ```
 
-It checks your setup, adds relay to Claude Code, and waits for turns. If something is missing, it tells you what to run.
+It checks your setup, adds relay to your agent, and waits for turns. If something is missing, it tells you what to run.
 
-**2. One person opens `claude`** in the project and says:
+**2. One person says what to do**, by telling their agent:
 
 > Start a relay: make search results load in under 200 ms.
 
-That is all. Relay makes a branch, everyone running `relay up` joins by themselves, and they take turns. Nobody names teammates, sets a turn size or says go.
+or by putting it straight in the command: `relay up "make search results load in under 200 ms"`.
 
-You need [uv](https://docs.astral.sh/uv/), git, Claude Code, and a git remote you all can push to. The [`gh`](https://cli.github.com) CLI is optional: it gives you your GitHub name and lets relay post in issues and pull requests. For the short `relay` command, run `uv tool install git+https://github.com/odahleh/relay`.
+That is all. Relay makes a branch, everyone running `relay up` joins by themselves, and they take turns. Nobody names teammates, sets a turn size or says go. It stops when the task is finished or it needs a human, and then it asks.
 
-When a turn is used up, the agent hands off and the next person's listener picks up on their account. It stops when the task is finished or it needs a human, and asks in the thread.
+You need [uv](https://docs.astral.sh/uv/), git, a git remote you all can push to, and a coding agent. The [`gh`](https://cli.github.com) CLI is optional: it gives you your GitHub name and lets relay post in issues and pull requests. For the short `relay` command, run `uv tool install git+https://github.com/odahleh/relay`.
+
+## Works with
+
+| Agent | | Tested |
+| --- | --- | --- |
+| **Claude Code** | `relay up` | Real tasks, including two people on two accounts |
+| **Codex** | `relay up --agent codex` | New. The real Codex CLI has taken a turn between two Claude Code turns, but with scripted model replies, not yet OpenAI's models |
+| **Anything with a shell** | `relay up --agent "my-agent run"` | New. No MCP needed: the agent uses `relay` as shell commands. Tested with an agent given only a shell |
+
+Mix them freely: the log is the same whoever drives. For other agents, turns are timed instead of metered, and the log holds their checkpoints and notes rather than every step ([details](docs/guide.md#other-agents)).
 
 <div align="center">
 <br>
@@ -64,16 +74,28 @@ Relay treats the task like a thread and your accounts like cores.
 | **Shared memory** | The full session log on a git branch. Nothing is summarized away |
 | **Blocked** | Needs a human: the agent asks in the thread and waits for a reply |
 
+## Fair questions
+
+**Doesn't handing off burn tokens twice?** Each handoff costs something: the next agent starts fresh and has to read in. @@COST@@
+
+**Isn't this account sharing?** No. Everyone uses their own login on their own machine, running the official program. Relay never sees a password or token and has no server; what is shared is the work, through your git remote. It is still automation on your account, though, so check that your plan's terms fit how you use it. API keys work too.
+
+**Why not one agent and a good handoff note?** For a task that fits in one person's budget, do that. Relay is for the ones that don't. It does the parts people skip: writing the note, pushing the half-done work, noticing whose turn it is, and keeping the full log searchable so the next agent doesn't retry what already failed.
+
+**What if someone's laptop is closed, or they run out?** The next person takes over from the last checkpoint. [What keeps it moving](docs/guide.md#what-keeps-it-moving).
+
+**Can two agents overwrite each other?** Only one drives at a time, and git decides who gets the seat.
+
 ## Before you use it
 
 - **It pushes to your repository.** Each checkpoint commits the whole working copy to the feature branch, and the agent's conversation goes to a `relay-log/<branch>` branch that anyone with repo access can read. Secret redaction is best-effort. See [SECURITY.md](SECURITY.md).
-- **Unattended agents can edit files but not run commands**, so they cannot run your tests until you [allow that](docs/guide.md#what-an-unattended-agent-may-do).
-- **Claude Code only**, for now.
-- **Early (v0.1).** It has run a handful of small real tasks, one of them with two people on two accounts. Start with something low-stakes.
+- **Teammates steer your agent.** Relay with people you would give push access to.
+- **Let it run your tests.** Unattended Claude Code agents can edit files but not run commands until you say which: `relay up --allow "npm test"`.
+- **Early (v0.1).** It has run small real tasks and a lot of simulated ones. Start with something low-stakes.
 
 ## More
 
-- [Guide](docs/guide.md): manual handoffs, where updates go, budgets, what keeps a relay moving, the five tools, limits
+- [Guide](docs/guide.md): other agents, manual handoffs, where updates go, budgets, what keeps a relay moving, the five tools, limits
 - [Design notes](docs/design.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 [MIT](LICENSE)

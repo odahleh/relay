@@ -17,7 +17,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -27,8 +26,8 @@ from pathlib import Path
 
 from . import codex
 from .core import Relay
-from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts
-from .store import Repo, Store, own_case, safe_name
+from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, stop_group
+from .store import NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
 PICKUP_PROMPT = (
@@ -123,7 +122,7 @@ def last_line(output: str) -> str:
     return lines[-1][:200] if lines else ""
 
 
-def remote_states(repo: Repo, on_fetch=None) -> dict[str, dict]:
+def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
     """state.json of every relay in this repository, by feature branch. on_fetch hears the fetch error, or ""."""
     prefix, me = LOCAL_REF, repo.me()
     if repo.has_remote:
@@ -138,13 +137,15 @@ def remote_states(repo: Repo, on_fetch=None) -> dict[str, dict]:
         if p.returncode != 0:
             continue
         try:
-            state = own_case(json.loads(p.stdout), me)
-        except ValueError:
+            state = own_case(checked(json.loads(p.stdout)), me)
+        except ValueError as e:
+            if on_bad:
+                on_bad(ref[len(prefix):], str(e))
             continue
         if state.get("open"):  # people who joined count at once, even if the driver vanished before writing them down
             names = git(repo.top, "ls-tree", "--name-only", ref, "joins/", check=False).stdout.split("\n")
             for who in (n[len("joins/"):-len(".json")] for n in names if n.endswith(".json")):
-                if who not in state["rotation"]:
+                if NAME.fullmatch(who) and who not in state.setdefault("rotation", []):
                     state["rotation"].append(who)
         states[ref[len(prefix):]] = state
     return states
@@ -252,12 +253,13 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
         log.write(f"\n=== {now_iso()} {'resume' if resume else 'pickup'} in {wd}\n")
         log.flush()
         try:
-            child = subprocess.Popen(cmd, cwd=str(wd), env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            child = subprocess.Popen(cmd, cwd=str(wd), env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
             try:
                 if pid_path:
                     note_process(pid_path, child.pid)
                 return child.wait(timeout=opts.timeout)
             except BaseException:  # too long, or the listener is being stopped: do not leave it running
+                stop_group(child.pid)
                 child.kill()
                 child.wait()
                 raise
@@ -277,13 +279,38 @@ def kick_off(goal: str, turn: int | None = None) -> str:
     repo = Repo()
     if repo.dirty():
         raise RelayError("you have uncommitted changes, and a relay would commit them. Commit or stash them first.")
-    before = repo.branch
-    Relay(resolve=False).start(goal, quantum_units=turn)
-    relay = Relay(resolve=False)
-    relay.handoff("Nothing has been done yet: this is the first turn.", relay.me, summary="Started")
-    if before and before != relay.repo.branch:
+    before, head, made, said = repo.branch, repo.head(), "", ""
+    try:
+        said = Relay(resolve=False).start(goal, quantum_units=turn)
+        relay = Relay(resolve=False)
+        made = relay.repo.branch
+        said += "\n" + relay.handoff("Nothing has been done yet: this is the first turn.", relay.me, summary="Started")
+        state = remote_states(repo).get(made, {})
+        there = git(repo.top, "ls-remote", "--heads", "origin", f"refs/heads/{made}", check=False).stdout.strip()
+        if not there or state.get("driver") or state.get("next") != relay.me:
+            why = [x for x in said.splitlines() if x.startswith(("Warning:", "- "))]
+            raise RelayError("the relay could not be started, because it did not reach `origin`.\n" + "\n".join(why[-3:]))
+    except RelayError:
+        made = made or Repo().branch
+        if before and made != before:
+            git(repo.top, "switch", "-q", before, check=False)
+            _discard(repo, made, head)
+        raise
+    if before and before != made:
         git(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
-    return relay.repo.branch
+    return made
+
+
+def _discard(repo: Repo, branch: str, head: str) -> None:
+    """Take back a relay that failed to start moments ago: only its log, and its branch if nothing is on it."""
+    other = copy.copy(repo)
+    other.branch = branch
+    git(repo.top, "worktree", "remove", "--force", Store(other).wt, check=False)
+    git(repo.top, "branch", "-D", f"relay-log/{branch}", check=False)
+    git(repo.top, "push", "-q", "origin", "--delete", f"relay-log/{branch}", check=False)
+    if git(repo.top, "rev-parse", f"refs/heads/{branch}", check=False).stdout.strip() == head:
+        git(repo.top, "branch", "-D", branch, check=False)
+        git(repo.top, "push", "-q", "origin", "--delete", branch, check=False)
 
 
 def emitter(repo: Repo, opts: Options, say):
@@ -306,6 +333,7 @@ def emitter(repo: Repo, opts: Options, say):
 
 _last_post_errors: dict[str, str] = {}
 _last_fetch_errors: dict[str, str] = {}
+_told_bad: set[tuple[str, str]] = set()
 
 
 def _withdrawn(repo: Repo, branch: str) -> bool:
@@ -384,7 +412,12 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
         elif before and not error:
             emit("online", "", "the remote is reachable again")
 
-    for branch, state in sorted(remote_states(repo, on_fetch).items()):
+    def on_bad(branch: str, why: str) -> None:
+        if (str(repo.top), branch) not in _told_bad:
+            _told_bad.add((str(repo.top), branch))
+            emit("error", branch, f"ignoring this relay: {why[:200]}")
+
+    for branch, state in sorted(remote_states(repo, on_fetch, on_bad).items()):
         try:
             started += _handle(repo, opts, emit, me, branch, state)
         except Exception as e:  # one broken relay must not take the listener, or the other relays, down
@@ -440,7 +473,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
                     info["told_orphan"] = orphan
                     repo.save_local(loc)
                 return 0
-            os.kill(orphan, signal.SIGTERM)
+            stop_group(orphan)
         # Taking a seat that is not mine by right (a quiet driver, or someone who never picked up) is forced.
         # An open seat is anyone's: a plain pickup, which only the first to arrive gets.
         takeover = not mine and status != "parked" and state.get("next") != me and bool(state.get("driver") or state.get("next"))

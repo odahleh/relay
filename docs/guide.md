@@ -8,12 +8,12 @@ Only the goal is needed. The rest has defaults, and you can say otherwise in the
 
 | Default | To change it, add |
 | --- | --- |
-| Open: anyone running `relay listen` in the repository joins the rotation | "with @bob and @cara" to limit it to them |
+| Open: anyone running `relay up` in the repository joins the rotation | "with @bob and @cara" to limit it to them |
 | Turns of 400k units | "turns of 1.5M units", or "manual handoffs" for none |
 | Updates kept in git (`relay status`, `relay say`) | "post updates on PR 42", or "open an issue for it" |
 | A new `relay/<goal>` branch if you are on the default branch | start from the branch you want |
 
-Someone who joins an open relay gets a turn when the current one ends. `relay listen --named-only` opts a listener out of open relays.
+Someone who joins an open relay gets a turn when the current one ends. `relay up --named-only` opts a listener out of open relays.
 
 ## How a turn goes
 
@@ -43,7 +43,7 @@ flowchart LR
 
 | | |
 | --- | --- |
-| **Claude Code cannot start** | If someone's Claude Code is logged out or missing, their turn passes to the next person and their listener says what to run. With nobody else around, it waits and tries again. |
+| **The agent cannot start** | If someone's agent is logged out or missing, their turn passes to the next person and their listener says what to run. With nobody else around, it waits and tries again. |
 | **It needs a human** | The agent posts its question in the thread and parks. Any reply from a teammate wakes it. |
 | **It gets stuck** | If an unattended agent exits twice without progress, the relay parks itself and says so in the thread. |
 | **Your checkout is dirty** | With uncommitted changes on the relay's branch, the listener leaves it alone until it is clean. |
@@ -54,25 +54,60 @@ A listener usually runs out of sight. Every pickup, exit, park, pass and warning
 
 - printed, with the agent's question in full when it parks;
 - appended to `.git/relay/listen/events.log`, one JSON object per line;
-- sent to a command of yours with `relay listen --on-event CMD`. The event arrives as JSON on stdin and in `$RELAY_EVENT`, `$RELAY_BRANCH` and `$RELAY_MESSAGE`.
+- sent to a command of yours with `relay up --on-event CMD`. The event arrives as JSON on stdin and in `$RELAY_EVENT`, `$RELAY_BRANCH` and `$RELAY_MESSAGE`.
 
 ```sh
-relay listen --on-event 'osascript -e "display notification \"$RELAY_MESSAGE\" with title \"relay: $RELAY_EVENT\""'
+relay up --on-event 'osascript -e "on run argv" -e "display notification (item 1 of argv) with title \"relay\"" -e "end run" "$RELAY_MESSAGE"'
 ```
+
+The message contains text written by teammates' agents. Pass it as an argument, as here, and never paste it into code.
 
 `relay status` shows the parked question or the latest handoff notes, so you never need the thread to find them.
 
 ## What an unattended agent may do
 
-It runs with Claude Code's `acceptEdits` mode plus the relay tools, and whatever your own settings already allow. So by default it can **edit files but not run shell commands**, which means it cannot run your tests. To let it, allow those commands in the project's committed `.claude/settings.json`, for example:
+Claude Code runs in its `acceptEdits` mode plus the relay tools, and whatever your own settings already allow. So by default it can **edit files but not run shell commands**, which means it cannot run your tests. To let it, name the commands:
+
+```sh
+relay up --allow "npm test" --allow "npm run lint"
+```
+
+Or allow them for everyone in the project's committed `.claude/settings.json`, for example:
 
 ```json
 { "permissions": { "allow": ["Bash(npm test:*)", "Bash(npm run lint)"] } }
 ```
 
-Claude Code only honours that file in a folder you have trusted, so open Claude Code in your clone once and accept the prompt; the listener tells you if the rules were ignored. Or pass flags through, for example `relay listen --claude-args "--allowedTools 'Bash(npm test:*)'"`. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
+Claude Code only honours that file in a folder you have trusted, so open Claude Code in your clone once and accept the prompt; the listener tells you if the rules were ignored. Think before loosening this: the agent is steered by your teammates' messages and nobody is watching it. Each run is logged under `.git/relay/listen/`.
 
 Unattended agents get relay's tools and the coding ones (read, edit, write, search, run), not subagents, web search, skills or your other MCP servers: every tool description is paid for at each pickup and again on every call. If a task needs them, use `relay up --full`.
+
+Codex runs in its own `workspace-write` sandbox: it can run commands, which can only write inside the project and have no network. Relay's own commits and pushes happen outside that sandbox.
+
+`--agent-args "…"` passes extra flags to either.
+
+## Other agents
+
+`relay up` uses Claude Code if you are signed in to it, else Codex. To choose, use `--agent codex`, or give the command of any agent that takes a prompt and can run shell commands:
+
+```sh
+relay up --agent "my-agent run"            # the prompt is added at the end
+relay up --agent "my-agent -m {prompt} -y" # or goes where you say
+```
+
+Allow that agent to run `relay` commands and to edit files; relay cannot set its permissions. It uses these, and so can any agent you talk to yourself:
+
+```sh
+relay start "make search faster"
+relay pickup
+relay checkpoint "added the index" --notes "what the next agent should know"
+relay end handoff --notes "done so far, what failed, what is next"   # or: finished, needs_human
+relay recall "search index"
+```
+
+If your agent supports MCP, you can also add relay as a server: `uvx --from git+https://github.com/odahleh/relay relay mcp`.
+
+Relay reads the sessions of Claude Code and Codex, so their full log is kept and their usage is counted. For any other agent, the log holds its checkpoints and notes, and a default turn is 10 minutes. Adding one properly means a small module like [`codex.py`](../src/relay_mcp/codex.py).
 
 ## Manual handoffs, without a listener
 
@@ -140,17 +175,17 @@ It prints nothing until a threshold is crossed. Written against the documented h
 | `end` | Finish the turn: hand off, declare the goal met, or ask a human and wait |
 | `recall` | Search cached findings and the full log, across everyone; read a stored output in full |
 
-Five tools, so the relay itself costs little context. People use the `relay` command instead: `listen`, `status`, `say`, `pass`.
+Five tools, so the relay itself costs little context. People use the `relay` command instead: `up`, `status`, `say`, `pass`. (`relay listen` is `up` without the setup checks.)
 
 ## Limits
 
-- **Claude Code only, for now.** Log capture and budget tracking read Claude Code's transcript. In other MCP clients the tools run, but the log holds only checkpoint notes and budgets are not tracked. Adding a harness means one small adapter ([`transcript.py`](../src/relay_mcp/transcript.py)).
+- **Codex support is new.** It is tested against codex-cli 0.180 with scripted model replies, not yet on a long task with OpenAI's models. Units weigh its tokens like Claude's, which is only roughly right.
 - **A pickup starts a fresh session.** The next agent reads its context cold once, so hand off at natural breakpoints, not constantly.
 - **Commit hooks apply to checkpoints.** A hook that reformats and rejects is retried once. If it still rejects, the agent cannot hand off until the code commits; unattended, it parks and says where the work is.
 - **Checkpoints run `git add -A`** on your feature branch. Keep secrets and junk in `.gitignore`.
 - **The log contains your conversation.** It is pushed to the same remote as the code. Secret scrubbing is best-effort. Delete the log when the work merges: `git push origin --delete relay-log/<branch>`.
-- **Hands-free mode needs each person's machine on** with `relay listen` running. It has run a handful of small real tasks so far, one of them with two people on two accounts. Start with something low-stakes.
-- **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 but never against a real limit. If it misses, the relay parks for a human instead of passing on.
+- **Hands-free mode needs each person's machine on** with `relay up` running. It has run a handful of small real tasks so far, one of them with two people on two accounts. Start with something low-stakes.
+- **Usage-limit detection is a text match** on the agent's error output, checked against the wording in Claude Code 2.1.340 and codex-cli 0.180 but never against a real limit. If it misses, the relay parks for a human instead of passing on.
 - **Turn sizes are a judgment call.** Each pickup costs a cold read (tens of thousands of units), so turns well under 500k units waste a noticeable share on switching.
 - **GitHub and local threads only.** No Slack adapter yet.
-- Claude Code's transcript format is internal and may change; relay skips what it does not recognise.
+- The transcript formats of Claude Code and Codex are internal and may change; relay skips what it does not recognise.

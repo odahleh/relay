@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 try:  # mcp 2.x
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
 except ImportError:  # mcp 1.x, where the same class is called FastMCP
+    from mcp.server.fastmcp import Context
     from mcp.server.fastmcp import FastMCP as MCPServer
 
 from .core import Relay
@@ -67,7 +69,17 @@ def _tool(fn):
         return mcp.tool()(fn)
 
 
-def _run(fn) -> str:
+def _agent_of(client: str) -> str:
+    """Which agent is calling, from the name it gives itself: decides whose session files may be read."""
+    return "claude" if client.startswith("claude-code") else "codex" if client.startswith("codex") else "other"
+
+
+def _run(fn, ctx=None) -> str:
+    if not os.environ.get("RELAY_AGENT"):
+        info = getattr(getattr(ctx, "session", None), "client_params", None)
+        info = getattr(info, "client_info", None) or getattr(info, "clientInfo", None)
+        if info is not None:
+            os.environ["RELAY_AGENT"] = _agent_of(str(getattr(info, "name", "")))
     try:
         return fn(Relay(_repo_path))
     except RelayError as e:
@@ -82,6 +94,7 @@ def _use(repo_path: str | None) -> None:
 
 @_tool
 def start(
+    ctx: Context,
     goal: str,
     teammates: list[str] | None = None,
     quantum_units: int | None = None,
@@ -106,12 +119,12 @@ def start(
     repo_path: the repository, if the agent was not started inside it.
     """
     _use(repo_path)
-    return _run(lambda r: r.start(goal, budget_units, thread, teammates, include_prior_session, quantum_units))
+    return _run(lambda r: r.start(goal, budget_units, thread, teammates, include_prior_session, quantum_units), ctx)
 
 
 @_tool
 def pickup(
-    budget_units: int | None = None, force: bool = False, trail_tokens: int | None = None, repo_path: str | None = None
+    ctx: Context, budget_units: int | None = None, force: bool = False, trail_tokens: int | None = None, repo_path: str | None = None
 ) -> str:
     """Take over the relay on the current branch and load its context.
 
@@ -121,11 +134,11 @@ def pickup(
     trail_tokens: load more of the recent trail than the default; everything stays searchable with recall.
     """
     _use(repo_path)
-    return _run(lambda r: r.pickup(budget_units, force, trail_tokens))
+    return _run(lambda r: r.pickup(budget_units, force, trail_tokens), ctx)
 
 
 @_tool
-def checkpoint(summary: str, notes: str = "", findings: list[dict] | None = None, commit_code: bool = True) -> str:
+def checkpoint(ctx: Context, summary: str, notes: str = "", findings: list[dict] | None = None, commit_code: bool = True) -> str:
     """Save progress: commit and push the code, append the session log, post an update, read teammates' replies.
 
     summary: one line on what this step did (it becomes the commit message and the thread update).
@@ -135,11 +148,11 @@ def checkpoint(summary: str, notes: str = "", findings: list[dict] | None = None
       function names>", "files": ["<repository paths it depends on>"]}; it is flagged stale when a file changes.
     commit_code: set false to log without committing the working tree.
     """
-    return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings))
+    return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings), ctx)
 
 
 @_tool
-def end(outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None) -> str:
+def end(ctx: Context, outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None) -> str:
     """End your turn: checkpoint and give up the driver seat. Stop working on the task afterwards.
 
     outcome: "handoff" passes the task to the next person; "finished" closes the relay because the goal is
@@ -149,17 +162,17 @@ def end(outcome: Literal["handoff", "finished", "needs_human"], notes: str, next
     next_person: handoff only: their GitHub login. Omit in a round robin: the next in the rotation is chosen.
     """
     if outcome == "finished":
-        return _run(lambda r: r.finish(notes))
+        return _run(lambda r: r.finish(notes), ctx)
     if outcome == "needs_human":
-        return _run(lambda r: r.park(notes))
+        return _run(lambda r: r.park(notes), ctx)
     if outcome != "handoff":
         return 'ERROR: outcome must be "handoff", "finished" or "needs_human". Nothing was ended.'
-    return _run(lambda r: r.handoff(notes, next_person))
+    return _run(lambda r: r.handoff(notes, next_person), ctx)
 
 
 @_tool
 def recall(
-    query: str = "", id: str = "", stretch: int | None = None, start: int = 0, count: int = 40,
+    ctx: Context, query: str = "", id: str = "", stretch: int | None = None, start: int = 0, count: int = 40,
     search_outputs: bool = False, offset: int = 0,
 ) -> str:
     """Look back: cached findings and the full session log, across everyone who has driven.
@@ -170,7 +183,7 @@ def recall(
     stretch and start: page through that stretch's events in order.
     With nothing: list the cached findings and the stretches.
     """
-    return _run(lambda r: r.recall(query, id, stretch, start, count, search_outputs, offset))
+    return _run(lambda r: r.recall(query, id, stretch, start, count, search_outputs, offset), ctx)
 
 
 def main() -> None:

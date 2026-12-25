@@ -46,7 +46,9 @@ def rollout(world, monkeypatch, tmp_path):
     return f
 
 
-def test_a_codex_session_reads_like_any_other(world, rollout):
+def test_a_codex_session_reads_like_any_other(world, rollout, monkeypatch):
+    assert find_transcript(world.a) is None  # nobody said a Codex session is asking
+    monkeypatch.setenv("RELAY_AGENT", "codex")
     assert find_transcript(world.a) == rollout and find_transcript(world.b) is None
     events = [e for x in read_new(rollout)[0] for e in normalize(x)]
     assert [(e["kind"], e.get("text") or e.get("tool")) for e in events] == [

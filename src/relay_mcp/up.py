@@ -51,6 +51,12 @@ def setup(say=print, agent: str | None = None, starting: bool = False) -> str:
     if p.returncode != 0:
         why = (p.stderr.strip().splitlines() or ["no details"])[0][:200]
         return stop("repo", f"cannot reach `origin`: {why}", "check your connection and your access to the repository")
+    if git(repo.top, "var", "GIT_COMMITTER_IDENT", check=False).returncode != 0:
+        return stop("repo", "git does not know who you are, so it cannot commit", 'git config --global user.name "Your Name" && git config --global user.email you@example.com')
+    p = git(repo.top, "push", "--dry-run", "--no-verify", "-q", "origin", "HEAD:refs/heads/relay-access-check", check=False)
+    if p.returncode != 0:
+        why = (p.stderr.strip().splitlines() or ["no details"])[0][:200]
+        return stop("repo", f"you cannot push to `origin`: {why}", "ask for write access, or use a repository or fork of your own")
     ok("repo", repo.top.name)
 
     gh = run(["gh", "api", "user", "--jq", ".login"], repo.top, check=False) if _has("gh") else None

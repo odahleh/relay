@@ -28,8 +28,14 @@ _PATTERNS = [
     (
         "assignment",
         re.compile(
-            r"(?im)^(\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)(['\"]?)[^\s'\"]{8,}\2"
+            # at the start of a line, also behind a line number or diff mark, as file reads show it
+            r"(?im)^([ \t]*(?:\d+[ \t]*[→\t:|\-][ \t]*|[+\-][ \t]*)?(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)(['\"]?)[^\s'\"]{8,}\2"
         ),
+    ),
+    (
+        # and anywhere in a command, when the name looks like an environment variable
+        "assignment",
+        re.compile(r"((?<![A-Za-z0-9_])[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*=)(['\"]?)(?!\[REDACTED|\$)[^\s'\"\\]{8,}\2"),
     ),
 ]
 
