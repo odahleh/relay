@@ -34,8 +34,7 @@ PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
     "Call the relay pickup tool, read what it returns, and continue the task. Checkpoint after each "
     "meaningful step, with notes the next agent could continue from: when your turn is used up, the checkpoint "
-    "hands off by itself and says so. Report every approach that failed, and why, in dead_ends, and do not repeat "
-    "the ones pickup lists. Then stop. Otherwise finish by calling the relay end tool exactly once, "
+    "hands off by itself and says so. Then stop. Otherwise finish by calling the relay end tool exactly once, "
     "without a checkpoint right before it (it makes one): "
     "outcome='handoff' with notes for the next agent when a relay tool says QUANTUM REACHED or "
     "OVER BUDGET; outcome='finished' with a summary if the goal is fully met; outcome='needs_human' "
@@ -104,7 +103,7 @@ def custom_command(agent: str, prompt: str) -> list[str]:
     relay = shlex.quote(str(Path(sys.executable).parent / "relay"))
     prompt += (
         f"\n\nIf you have no relay tools, they are also shell commands:\n{relay} pickup [--force]\n"
-        f'{relay} checkpoint "what this step did" --notes "..." [--dead-end "what was tried and why it failed"]\n'
+        f'{relay} checkpoint "what this step did" --notes "..."\n'
         f'{relay} end handoff|finished|needs_human --notes "..."\n{relay} recall "words to search for"\n'
         "Use --notes - to read long notes from standard input."
     )

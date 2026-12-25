@@ -80,7 +80,6 @@ Relay treats the task like a thread and your accounts like cores.
 | **Core** | A teammate's account; each pays for the time it runs |
 | **Time slice** | A turn, sized in units of usage |
 | **Context switch** | A handoff. The next agent loads the goal, every checkpoint and the recent work |
-| **Branch history** | A list of dead ends: what was tried, and why it failed. Every later agent sees all of it, so nobody goes in circles |
 | **Shared memory** | The session log on a git branch, not just a summary. Search it, or read any step in full |
 | **Blocked** | Needs a human: the agent asks in the thread and waits for a reply |
 

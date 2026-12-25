@@ -28,7 +28,7 @@ flowchart LR
 
 1. The driving agent works and checkpoints. At the first checkpoint after its turn reaches the quantum, it hands off to the next person in the rotation. Using up a turn never cuts the agent off mid-step; only a run longer than `--timeout` (two hours) is stopped.
 2. That person's listener notices and starts an agent on **their** account. It runs in a separate worktree under `~/.relay/work/`, so their own checkout is not touched; if they already have the relay's branch checked out and clean, it runs there.
-3. That agent loads the goal, the handoff notes, every dead end so far, the checkpoints, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
+3. That agent loads the goal, the handoff notes, what teammates have said, every checkpoint, cached findings and the recent trail, then works its turn and hands off again. Round and round until an agent calls the task finished.
 
 ## What keeps it moving
 
@@ -184,8 +184,6 @@ It prints nothing until a threshold is crossed.
 | `checkpoint` | Commit and push code, save the log, post an update, read replies, cache findings, report budget |
 | `end` | Finish the turn: hand off, declare the goal met, or ask a human and wait |
 | `recall` | Search cached findings and the full log, across everyone; read a stored output in full |
-
-Both `checkpoint` and `end` take `dead_ends`: what was tried and why it failed. The list stays with the relay, is shown to every agent that picks up, and is in `relay status`.
 
 Five tools, so the relay itself costs little context. People use the `relay` command instead: `up`, `status`, `say`, `pass`. (`relay listen` is `up` without the setup checks.) Wherever this guide says `relay` and you have not installed it, type `uvx --from git+https://github.com/odahleh/relay relay`.
 

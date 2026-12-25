@@ -85,8 +85,6 @@ def checked(state) -> dict:
     for h in state.get("handoffs") or []:
         need(name(h.get("from") or "x") and name(h.get("to") or "x") and isinstance(h.get("notes") or "", str), "handoff")
     need(isinstance(state.get("thread") or {}, dict), "thread")
-    dead = state.get("dead_ends") or []
-    need(isinstance(dead, list) and all(isinstance(d, dict) and isinstance(d.get("what"), str) and name(d.get("by")) for d in dead), "dead_ends")
     return state
 
 
