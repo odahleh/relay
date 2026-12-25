@@ -12,6 +12,7 @@ From a simulated team run with live agents.
 - Redaction covers quoted secrets such as `"password": "…"` and `apiKey = "…"`; home folder paths are shortened to `~`.
 - The listener says when a relay finished, when the remote is unreachable, and why an agent failed.
 - `relay` typed in a terminal shows help instead of silently starting the server.
+- Handoffs cost much less: unattended agents start with only the coding tools (`--full` gives them everything), hand off in one call instead of two, and pickups are capped. Before, a pickup on a long relay could be too large for Claude Code to show.
 - Only the first agent to arrive gets an open turn. Before, agents could take it from each other and lose work.
 - A listener that was killed no longer leaves two agents editing at once: the next one waits for the first agent.
 - The listener never starts an agent on top of a turn a person picked up themselves.

@@ -42,6 +42,11 @@ def clean(text: str | None, limit: int) -> str:
     return text
 
 
+def _short(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 class Relay:
     def __init__(self, cwd: str | None = None, resolve: bool = True):
         # resolve=False: never go looking for a session transcript. The command line and the listener
@@ -332,7 +337,7 @@ class Relay:
             "members": members, "thread": {"kind": "local"},
             "mode": "round_robin" if quantum_units else "manual", "quantum": quantum_units or None,
             "rotation": rotation, "open": is_open, "status": "active", "handoff_at": None,
-            "checkpoints": [], "handoffs": [], "inbox_cursor": 0,
+            "checkpoints": [], "handoffs": [], "inbox_cursor": 0, "base_sha": r.head(),
             "stats": {"events": 0, "raw_chars": 0, "stored_chars": 0},
         }
         warnings: list[str] = []
@@ -375,7 +380,7 @@ class Relay:
         ]
         return "\n".join(out + [f"Warning: {w}" for w in warnings])
 
-    def pickup(self, budget_units=None, force=False, trail_tokens=15000) -> str:
+    def pickup(self, budget_units=None, force=False, trail_tokens=None) -> str:
         r = self.repo
         state = self._load()
         driver = state.get("driver")
@@ -463,6 +468,22 @@ class Relay:
             "and this checkout now has the relay's code."
         )
 
+    def _touched(self, state: dict) -> str:
+        """The files the relay has worked on, so the next agent does not spend calls finding them."""
+        if not state.get("base_sha"):
+            return ""
+        p = git(self.repo.top, "diff", "--name-only", "-z", "--diff-filter=d", state["base_sha"], "HEAD", check=False)
+        names = [n for n in p.stdout.split("\0") if n] if p.returncode == 0 else []
+        rows = []
+        for n in names[:40]:
+            try:
+                data = (self.repo.top / n).read_bytes()
+            except OSError:
+                continue
+            size = "binary" if b"\0" in data[:8000] else data.count(b"\n")
+            rows.append(f"{n} ({size})")
+        return ", ".join(rows) + (f", and {len(names) - 40} more" if len(names) > 40 else "")
+
     def _context(self, state: dict, trail_tokens: int, warnings: list[str]) -> str:
         out = [
             f"# Relay on `{state['branch']}` — you (@{self.me}) are now driving, stretch {state['stretch']}",
@@ -474,24 +495,40 @@ class Relay:
         if state["handoffs"]:
             h = state["handoffs"][-1]
             out += ["", f"## Handoff notes from @{h['from']} ({h['ts']})", h.get("notes", "") or "(none)"]
-        if state["checkpoints"]:
+        cps = state["checkpoints"]
+        if cps:
             out += ["", "## Checkpoints so far"]
-            for c in state["checkpoints"]:
-                out.append(f"{c['n']}. [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}")
-                if c.get("notes"):
-                    out.append(f"   notes: {c['notes']}")
+            if len(cps) > 20:
+                out.append(f"({len(cps) - 20} earlier ones not shown; search with recall)")
+            last_notes = state["handoffs"][-1].get("notes") if state["handoffs"] else None
+            for c in cps[-20:]:
+                recent = c["n"] > len(cps) - 3
+                out.append(f"{c['n']}. @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {_short(c['summary'], 300 if recent else 110)}")
+                if recent and c.get("notes") and c["notes"] != last_notes:
+                    out.append(f"   notes: {_short(c['notes'], 600)}")
+        files = self._touched(state)
+        if files:
+            out += ["", "## Files this relay has changed (lines)", files]
         entries = self._knowledge_entries()
         if entries:
             out += ["", "## Cached findings (search them with recall before re-exploring)"]
-            for e in entries:
-                answer = " ".join(e["finding"].split())
-                out.append(f"- {e['question']} → {answer[:240]}{'…' if len(answer) > 240 else ''}")
+            out += [f"- {_short(e['question'], 120)} → {_short(e['finding'], 200)}" for e in entries[-10:]]
+            if len(entries) > 10:
+                out.append(f"({len(entries) - 10} more; search with recall)")
         inbox = self._inbox(state, warnings)
         if inbox:
             out += ["", inbox]
         # The most recent part of the trail, newest last, within the token allowance.
+        # With real handoff notes the trail is a supplement; when a turn was cut short it is all there is.
+        cps, hs = state["checkpoints"], state["handoffs"]
+        cut_short = not hs or hs[-1].get("checkpoint") != len(cps) or (cps and cps[-1]["summary"] == "Passed mid-turn")
+        if trail_tokens is None:
+            trail_tokens = 4000 if cut_short else 1000
         allowance = max(0, int(trail_tokens)) * 4
-        events = list(self.store.iter_events())
+        everything = list(self.store.iter_events())
+        # Relay's own calls are already shown above, as checkpoints and notes.
+        own = {ev.get("id") for _, _, ev in everything if ev["kind"] == "tool_use" and "relay" in ev.get("tool", "")}
+        events = [e for e in everything if not (e[2].get("id") and e[2]["id"] in own)]
         picked: list[str] = []
         used = 0
         for stretch, _, ev in reversed(events):
@@ -584,6 +621,12 @@ class Relay:
                 self.knowledge_put(str(f["question"]), str(f["finding"]), list(f.get("files") or []))
             else:
                 warnings.append("A finding was skipped: each needs `question`, `finding` and `files`.")
+        if notes and commit_code and state.get("quantum") and os.environ.get("RELAY_UNATTENDED") and not warnings:
+            # The turn is used up and the notes are here: hand off now rather than pay for another call to say so.
+            spent, usage = self.spent()
+            nxt = self._next_in_rotation(state)
+            if usage and usage["units"] >= state["quantum"] and nxt:
+                return self._release(state, "handoff", notes, nxt, summary)
         cp = self._checkpoint(state, summary, notes, commit_code, warnings)
         budget_line, frac = self.budget_status(state)
         tail = "" if frac is None else f" · {frac:.0%} of turn" if state.get("quantum") else f" · budget {frac:.0%}"

@@ -33,10 +33,13 @@ from .thread import flush_outbox
 PICKUP_PROMPT = (
     "You are picking up a relay task autonomously; no human is watching this session. "
     "Call the relay pickup tool, read what it returns, and continue the task. Checkpoint after each "
-    "meaningful step. Always finish by calling the relay end tool exactly once, then stop: "
+    "meaningful step, with notes the next agent could continue from: when your turn is used up, the checkpoint "
+    "hands off by itself and says so. Then stop. Otherwise finish by calling the relay end tool exactly once, "
+    "without a checkpoint right before it (it makes one): "
     "outcome='handoff' with notes for the next agent when a relay tool says QUANTUM REACHED or "
     "OVER BUDGET; outcome='finished' with a summary if the goal is fully met; outcome='needs_human' "
-    "with the question if you cannot proceed without a human decision."
+    "with the question if you cannot proceed without a human decision. Nobody reads your last message, so "
+    "once your turn has ended reply only: done"
 )
 TAKEOVER_PROMPT = PICKUP_PROMPT.replace(
     "Call the relay pickup tool,",
@@ -56,6 +59,7 @@ RESUME_PROMPT = (
     "Call the relay pickup tool to see where things stand, then continue the task. Finish by calling "
     "the relay end tool exactly once (outcome handoff, finished or needs_human)."
 )
+CORE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
 LOG_REF = "refs/remotes/origin/relay-log/"
 LOCAL_REF = "refs/heads/relay-log/"
 
@@ -72,6 +76,7 @@ class Options:
     cooldown: int = 3600  # seconds to sit out after hitting a usage limit
     auth_cooldown: int = 900  # seconds to sit out when Claude Code cannot start on this machine
     on_event: str = ""  # shell command run for every event, with the event as JSON on stdin
+    full: bool = False  # give unattended agents everything: subagents, web, skills, other MCP servers
     named_only: bool = False  # do not join open relays; only take turns in relays that name me
 
 
@@ -195,10 +200,14 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
         server = {
             "command": sys.executable, "args": ["-m", "relay_mcp.cli", "mcp"],
             "env": {"RELAY_SESSION_ID": session_id, "RELAY_REPO": str(wd), "RELAY_USER": me, "RELAY_UNATTENDED": "1", "RELAY_EXPECT": expect},
+            "alwaysLoad": True,  # or the agent spends its first call looking the relay tools up
         }
         cmd = ["claude", "-p", prompt, "--mcp-config", json.dumps({"mcpServers": {"relay": server}})]
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
         cmd += ["--permission-mode", opts.permission_mode, "--allowedTools", "mcp__relay"]
+        if not opts.full:
+            # Every tool description is paid for on a cold pickup, and again (cached) on every call after it.
+            cmd += ["--strict-mcp-config", "--tools", CORE_TOOLS]
         cmd += opts.claude_args
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a") as log:

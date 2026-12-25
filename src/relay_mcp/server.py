@@ -44,7 +44,8 @@ searches cached findings and the full log, including other people's earlier atte
 recall with an id reads a stored output in full. After you work something out that took \
 real effort, pass it in the findings of your next checkpoint so no agent pays for it again.
 
-Ending your turn: call end exactly once, then stop working on the task.
+Ending your turn: call end exactly once, then stop working on the task. It checkpoints for you, so do \
+not call checkpoint right before it. If a checkpoint says it handed off, your turn has already ended.
 - outcome "handoff": when a relay tool says QUANTUM REACHED, NEARLY SPENT or OVER BUDGET, \
 or the user wants to pass it on. Notes: what is done, what was tried and failed, next step.
 - outcome "finished": when the goal is fully met. Notes: a summary.
@@ -56,6 +57,14 @@ Units are input-token equivalents (input x1, cache write x1.25, cache read x0.1,
 mcp = MCPServer("relay", instructions=INSTRUCTIONS)
 
 _repo_path: str | None = None
+
+
+def _tool(fn):
+    """Register a tool that returns plain text, not text wrapped again in JSON (which costs tokens)."""
+    try:
+        return mcp.tool(structured_output=False)(fn)
+    except TypeError:  # older mcp versions have no such option
+        return mcp.tool()(fn)
 
 
 def _run(fn) -> str:
@@ -71,7 +80,7 @@ def _use(repo_path: str | None) -> None:
         _repo_path = repo_path
 
 
-@mcp.tool()
+@_tool
 def start(
     goal: str,
     teammates: list[str] | None = None,
@@ -100,22 +109,22 @@ def start(
     return _run(lambda r: r.start(goal, budget_units, thread, teammates, include_prior_session, quantum_units))
 
 
-@mcp.tool()
+@_tool
 def pickup(
-    budget_units: int | None = None, force: bool = False, trail_tokens: int = 15000, repo_path: str | None = None
+    budget_units: int | None = None, force: bool = False, trail_tokens: int | None = None, repo_path: str | None = None
 ) -> str:
     """Take over the relay on the current branch and load its context.
 
     Returns the goal, handoff notes, every checkpoint, cached findings, new teammate messages and the most
     recent part of the session trail. If you are already driving, it shows the current state instead.
     force: take over even though someone else is marked as driving (only if they are unreachable).
-    trail_tokens: how much of the recent trail to load now; the rest stays searchable with recall.
+    trail_tokens: load more of the recent trail than the default; everything stays searchable with recall.
     """
     _use(repo_path)
     return _run(lambda r: r.pickup(budget_units, force, trail_tokens))
 
 
-@mcp.tool()
+@_tool
 def checkpoint(summary: str, notes: str = "", findings: list[dict] | None = None, commit_code: bool = True) -> str:
     """Save progress: commit and push the code, append the session log, post an update, read teammates' replies.
 
@@ -129,7 +138,7 @@ def checkpoint(summary: str, notes: str = "", findings: list[dict] | None = None
     return _run(lambda r: r.checkpoint(summary, notes, commit_code, findings))
 
 
-@mcp.tool()
+@_tool
 def end(outcome: Literal["handoff", "finished", "needs_human"], notes: str, next_person: str | None = None) -> str:
     """End your turn: checkpoint and give up the driver seat. Stop working on the task afterwards.
 
@@ -148,7 +157,7 @@ def end(outcome: Literal["handoff", "finished", "needs_human"], notes: str, next
     return _run(lambda r: r.handoff(notes, next_person))
 
 
-@mcp.tool()
+@_tool
 def recall(
     query: str = "", id: str = "", stretch: int | None = None, start: int = 0, count: int = 40,
     search_outputs: bool = False, offset: int = 0,

@@ -157,3 +157,62 @@ def test_two_processes_do_not_undo_each_others_bookkeeping(world):
     a["branches"]["x"].clear()
     one.save_local(a)
     assert one.local()["branches"] == {"x": {}, "y": {"offset": 2}}
+
+
+def test_an_unattended_checkpoint_hands_off_when_the_turn_is_used_up(world, monkeypatch):
+    ta = start_round_robin(world)
+    listen_as(world, monkeypatch, "bob", "work-handoff")
+    r = world.as_("alice", ta)
+    r.pickup()
+    ta.say("worked", {"input_tokens": 5000, "output_tokens": 0})  # over the 3000 quantum
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+    assert "QUANTUM REACHED" in r.checkpoint("a step")  # without notes the next agent would have nothing to go on
+    assert "Handed off" in r.checkpoint("another step", "next: the parser")
+    st = state_of(world)
+    assert st["next"] == "bob" and st["handoffs"][-1]["notes"] == "next: the parser"
+    assert st["checkpoints"][-1]["summary"] == "another step"
+
+
+def test_unattended_agents_start_lean(world, monkeypatch, tmp_path):
+    from relay_mcp.listen import Options, launch
+
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
+    fake.write_text('#!/bin/sh\necho "$*"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
+    monkeypatch.delenv("RELAY_AGENT_CMD", raising=False)
+    for full in (False, True):
+        log = tmp_path / f"{full}.log"
+        assert launch(world.b, "go", "id", False, Options(full=full), log, "bob") == 0
+        assert ("--strict-mcp-config --tools Bash,Read" in log.read_text()) is not full
+
+
+def test_a_long_relay_still_has_a_small_pickup(world, monkeypatch):
+    """Claude Code refuses to show tool results that are too long, and every pickup pays for this text."""
+    ta = Transcript(world.tmp / "alice.jsonl")
+    world.as_("alice", ta).start("Ship it " + "x" * 1500, teammates=["bob"])
+    r = world.as_("alice", ta)
+    for i in range(40):
+        (world.a / f"file{i}.py").write_text("a = 1\n" * i)
+        ta.tool("Bash", {"command": f"cmd {i} " + "y" * 700}, "out " * 300)
+        ta.tool("mcp__relay__checkpoint", {"summary": "own call"}, "saved")
+        r.checkpoint(f"step {i} " + "s" * 400, notes="n" * 5000, findings=[{"question": f"q{i}", "finding": "f" * 3000, "files": []}])
+    r.handoff("NEXT: the parser. " + "h" * 5000)
+    sh(world.b, "git", "fetch", "-q")
+    sh(world.b, "git", "switch", "-q", state_of(world, "relay/ship-it-" + "x" * 32)["branch"])
+    out = world.as_("bob").pickup()
+    assert len(out) < 26_000 and "NEXT: the parser" in out and "step 39" in out
+    assert "file39.py (39)" in out and "own call" not in out
+
+
+def test_a_turn_that_was_cut_short_brings_more_of_the_trail(world):
+    ta = Transcript(world.tmp / "alice.jsonl")
+    world.as_("alice", ta).start("Ship it", teammates=["bob"])
+    r = world.as_("alice", ta)
+    for i in range(30):
+        ta.say(f"thought {i} " + "z" * 300)
+    r.checkpoint("a step")
+    sh(world.b, "git", "fetch", "-q")
+    sh(world.b, "git", "switch", "-q", "relay/ship-it")
+    assert "thought 20" in world.as_("bob").pickup(force=True)

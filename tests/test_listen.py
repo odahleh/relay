@@ -18,8 +18,8 @@ from test_relay import USAGE, Transcript, sh, world  # noqa: F401  (world is a f
 AGENT = f"{sys.executable} {Path(__file__).parent / 'fake_agent.py'}"
 
 
-def state_of(world):
-    return json.loads(sh(world.remote, "git", "show", "relay-log/feature/rr:state.json"))
+def state_of(world, branch="feature/rr"):
+    return json.loads(sh(world.remote, "git", "show", f"relay-log/{branch}:state.json"))
 
 
 def listen_as(world, monkeypatch, who, plan, **opts):

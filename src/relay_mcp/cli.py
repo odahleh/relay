@@ -144,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         ls.add_argument("--stale", type=int, default=1800, help="seconds without a checkpoint before taking over from a driver who went quiet (default 1800)")
         ls.add_argument("--cooldown", type=int, default=3600, help="seconds to sit out after hitting a usage limit (default 3600)")
         ls.add_argument("--on-event", default="", metavar="CMD", help="shell command to run for every event (pickup, exit, park, ...); the event arrives as JSON on stdin and in $RELAY_EVENT, $RELAY_BRANCH, $RELAY_MESSAGE")
+        ls.add_argument("--full", action="store_true", help="give unattended agents all your tools, skills and MCP servers, not only the coding ones (costs more tokens)")
         ls.add_argument("--named-only", action="store_true", help="do not join open relays; only take turns in relays that name you")
         ls.add_argument("--timeout", type=int, default=7200, help="longest a single unattended run may last, in seconds")
         ls.add_argument("--permission-mode", default="acceptEdits", help="Claude Code permission mode for unattended runs")
@@ -168,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
 
         opts = Options(
             args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.claude_args),
-            stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only,
+            stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only, full=args.full,
         )
         try:
             if args.cmd == "up":
