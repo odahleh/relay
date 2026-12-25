@@ -15,7 +15,7 @@ import relay_mcp.listen as listen
 from relay_mcp.listen import Options, notify, run_once
 from relay_mcp.store import Repo
 from test_listen import AGENT, start_round_robin, state_of
-from test_relay import world  # noqa: F401  (world is a fixture)
+from test_relay import sh, world  # noqa: F401  (world is a fixture)
 
 
 @pytest.fixture
@@ -46,8 +46,23 @@ def test_teammates_see_the_question_once(parked, monkeypatch):
     assert str(parked.a) not in {top for top, _ in listen._open_questions} and len(said) == 1  # answered: nothing to ask any more
 
 
+def test_a_question_of_a_deleted_relay_is_forgotten(parked, monkeypatch):
+    monkeypatch.setenv("RELAY_USER", "alice")
+    run_once(Repo(str(parked.a)), Options(), say=lambda _: None)
+    assert listen._open_questions
+    sh(parked.remote, "git", "branch", "-D", "relay-log/feature/rr")
+    run_once(Repo(str(parked.a)), Options(), say=lambda _: None)
+    assert str(parked.a) not in {top for top, _ in listen._open_questions}
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a terminal")
-def test_type_the_answer_in_the_same_terminal(parked):
+@pytest.mark.parametrize("typed, then, answer", [
+    (b"light blue\n", b"", "light blue"),
+    (b"light blue,\nnot navy\n", b"\n", "light blue, not navy"),
+    (b"light blue,\nnot navy", b"\n", "light blue, not navy"),  # copied text mostly has no end of line at its end
+    (b"light blue,\nnot navy", b" or teal\n", "light blue, not navy or teal"),
+])
+def test_type_the_answer_in_the_same_terminal(parked, typed, then, answer):
     import pty
 
     main, side = pty.openpty()
@@ -73,14 +88,19 @@ def test_type_the_answer_in_the_same_terminal(parked):
         until("Type your answer here and press Enter: ")
         time.sleep(2.5)  # looks again for turns meanwhile, without disturbing the line
         assert seen.count("Type your answer") == 1 and seen.count("which colour?") == 1
-        os.write(main, b"light blue,\nnot navy\n")
+        os.write(main, typed)
+        if then:
+            until("Press Enter to send this answer: ")
+            time.sleep(1.5)
+            assert "Sent." not in seen
+            os.write(main, then)
         until("Sent. An agent carries on with your answer.")
     finally:
         os.killpg(child.pid, signal.SIGTERM)
         child.wait(10)
         os.close(main)
     out = parked.as_("alice").status()
-    assert "@alice: light blue, not navy" in out and "too early" not in out
+    assert f"@alice: {answer}\n" in out + "\n" and "too early" not in out
 
 
 def test_a_notification_passes_text_as_an_argument(monkeypatch):

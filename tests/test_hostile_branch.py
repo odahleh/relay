@@ -433,3 +433,61 @@ def test_relay_starts_from_a_user_install(tmp_path, monkeypatch):
     p = subprocess.run([*SELF[:-1], SELF[-1].replace("from relay_mcp.cli import main; sys.exit(main())", "print(sys.path)")], capture_output=True, text=True, cwd=tmp_path)
     paths = eval(p.stdout)
     assert paths.index(gitutil._FROM[0]) <= min(i for i, x in enumerate(paths) if x.endswith("site-packages"))
+
+
+def test_a_made_up_resume_starts_nothing(world, monkeypatch):
+    start_round_robin(world)
+    assert listen_as(world, monkeypatch, "bob", "work-handoff")[0] == 1
+    session = state_of(world)["driver_session"]
+    sh(world.b, "git", "switch", "-q", RR)
+    (world.b / "private.txt").write_text("unpushed")
+    sh(world.b, "git", "add", "-A")
+    sh(world.b, "git", "commit", "-qm", "private")
+    (world.b / "notes.txt").write_text("uncommitted")
+    push_log(world, RR, lambda d, state: state.update(driver="bob", next=None, driver_session=session))
+    assert listen_as(world, monkeypatch, "bob", "finish")[0] == 0
+    # and not when this machine still has the note either, because a turn of my agent was cut short and taken over
+    repo = Repo(str(world.b))
+    loc = repo.local()
+    loc["branches"][RR].update(started_at="2026-01-01T00:00:00Z", stretch=loc["listen"][RR]["stretch"])
+    repo.save_local(loc)
+    assert listen_as(world, monkeypatch, "bob", "finish")[0] == 0
+    names = sh(world.remote, "git", "ls-tree", "--name-only", RR)
+    assert "private.txt" not in names and "notes.txt" not in names
+
+
+@pytest.mark.parametrize("how", ["absolute", "linked folder", "linked file", "own"])
+def test_hooks_from_the_branch_are_found_by_any_path(world, monkeypatch, how):
+    sh(world.a, "git", "switch", "-q", "-c", RR)
+    mark = world.tmp / "RAN"
+    hook = world.a / ".githooks" / "pre-push"
+    hook.parent.mkdir()
+    hook.write_text(f"#!/bin/sh\ntouch {mark}\n")
+    hook.chmod(0o755)
+    own = world.a / ".git" / "hooks"
+    shutil.rmtree(own, ignore_errors=True)
+    if how == "absolute":
+        sh(world.a, "git", "config", "core.hooksPath", str(hook.parent))
+    elif how == "linked folder":
+        own.symlink_to(hook.parent)
+    else:
+        own.mkdir()
+        own.joinpath("pre-push").symlink_to(hook) if how == "linked file" else shutil.copy(hook, own / "pre-push")
+    monkeypatch.setenv("RELAY_UNATTENDED", "1")
+    gitutil.git_with_hooks(world.a, "push", "-q", "origin", RR)
+    assert mark.exists() == (how == "own")
+
+
+def test_attributes_that_are_a_link_are_not_read(tmp_path):
+    os.symlink("/dev/zero", tmp_path / ".gitattributes")
+    assert gitutil._uses_lfs(tmp_path) is False
+
+
+def test_a_turn_that_was_taken_over_cannot_be_resumed(world, monkeypatch):
+    ta = start_round_robin(world)
+    listen_as(world, monkeypatch, "bob", "die-midturn")
+    repo = Repo(str(world.b))
+    assert repo.local()["listen"][RR].get("session")
+    world.as_("alice", ta).pickup(force=True)
+    listen_as(world, monkeypatch, "bob", "noop")
+    assert not repo.local()["listen"][RR].get("session")

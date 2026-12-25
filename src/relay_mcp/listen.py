@@ -588,7 +588,10 @@ def run_once(repo: Repo, opts: Options, say=print) -> int:
             _told_bad.add((str(repo.top), branch))
             emit("error", branch, f"ignoring this relay: {why[:200]}")
 
-    for branch, state in sorted(remote_states(repo, on_fetch, on_bad).items()):
+    states = remote_states(repo, on_fetch, on_bad)
+    for key in [k for k in _open_questions if k[0] == str(repo.top) and k[1] not in states]:
+        del _open_questions[key]  # somebody deleted that relay
+    for branch, state in sorted(states.items()):
         try:
             with unattended(opts.full):
                 started += _handle(repo, opts, emit, me, branch, state)
@@ -615,6 +618,9 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         return 0
     info = loc.setdefault("listen", {}).setdefault(branch, {})
     mine = state.get("driver") == me
+    if not mine and info.get("session") and state.get("stretch", 0) > info.get("stretch", 0):
+        info.pop("session")  # somebody took that turn over, so there is nothing left to continue
+        repo.save_local(loc)
     if info.get("blocked_until", 0) > time.time():
         return 0  # the agent cannot start here and nobody else can take the turn; try again later
     try:
@@ -648,7 +654,10 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         elif mine:
             # Only continue a turn this listener started; never interfere with an interactive session.
             ours = state["driver_session"] == info.get("session") if "driver_session" in state else info.get("stretch") == state.get("stretch")
-            if info.get("session") and ours:
+            # Everybody can read the session's id in the log and write it there again, so this machine's own note counts
+            # too. It is cleared when a turn ends.
+            turn = loc.get("branches", {}).get(branch) or {}
+            if info.get("session") and ours and turn.get("started_at") and turn.get("stretch") == info.get("stretch"):
                 reason, resume = "continuing your unattended turn", True
         else:
             named = me in (state.get("rotation") or []) or me in (state.get("members") or []) or state.get("next") == me
@@ -665,7 +674,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             return 0
         # Where my agent left the branch, there is nothing of this person's on it. Anywhere else there could be.
         left_there = info.get("tip") and info["tip"] == _tip(repo, branch)
-        if not resume and not left_there and not _interrupted(repo, branch) and _has_own_work(repo, branch, state):
+        if not left_there and not _interrupted(repo, branch) and _has_own_work(repo, branch, state):
             if info.get("told_own_work") != state.get("stretch"):
                 emit("skipped", branch, f"{reason}, but your local `{branch}` has commits you never pushed, and the agent would push them. Push them yourself (or move them to another branch), and the agent starts by itself.")
                 info["told_own_work"] = state.get("stretch")
@@ -877,22 +886,53 @@ def _at_the_keyboard() -> bool:
         return False
 
 
+_pasted = b""  # several lines at once, waiting for Enter
+
+
 def _typed(seconds: float) -> str | None:
-    """What was typed within this time, pasted lines together. None for nothing."""
-    text = b""
-    while select.select([0], [], [], 0.2 if text else seconds)[0]:
-        more = os.read(0, 65536)
-        if not more:  # end of input: there will never be an answer here
-            time.sleep(0 if text else seconds)
-            break
-        text += more
+    """An answer, once Enter was pressed on it. None while there is none."""
+    global _pasted
+    if not select.select([0], [], [], seconds)[0]:
+        return None
+    text = os.read(0, 65536)
+    if not text:  # end of input: there will never be an answer here
+        time.sleep(seconds)
+        return None
+    more = _still_coming()
+    if more or text.count(b"\n") > 1:  # pasted, and the terminal took the ends of its lines for Enter
+        _pasted += text + more
+        print("\r\033[KPress Enter to send this answer: ", end="", flush=True)
+        return None
+    text, _pasted = _pasted + text, b""
     return text.decode("utf-8", "replace").strip() or None
+
+
+def _still_coming() -> bytes:
+    """The rest of a paste, with a last line that has no end yet. A terminal keeps that line back in its normal mode."""
+    import termios
+
+    normal = termios.tcgetattr(0)
+    by_character = termios.tcgetattr(0)
+    by_character[3] &= ~termios.ICANON
+    by_character[6][termios.VMIN], by_character[6][termios.VTIME] = 1, 0
+    text = b""
+    try:
+        termios.tcsetattr(0, termios.TCSANOW, by_character)
+        while select.select([0], [], [], 0.2)[0]:
+            more = os.read(0, 65536)
+            if not more:
+                break
+            text += more
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, normal)
+    return text
 
 
 _prompted: set[tuple] = set()
 
 
 def rest(repo: Repo, seconds: float, say) -> None:
+    global _pasted
     """Wait for the next look. If one relay is waiting for an answer, it can be typed here meanwhile."""
     mine = [(b, s) for (top, b), s in _open_questions.items() if top == str(repo.top) and (s.get("thread") or {}).get("kind") == "local"]
     if len(mine) != 1 or not _at_the_keyboard():
@@ -905,6 +945,7 @@ def rest(repo: Repo, seconds: float, say) -> None:
         import termios
 
         _prompted.add(key)
+        _pasted = b""
         termios.tcflush(0, termios.TCIFLUSH)  # typed before there was a question, so not an answer to it
         print("\r\033[KType your answer here and press Enter: ", end="", flush=True)
     answer = _typed(seconds)

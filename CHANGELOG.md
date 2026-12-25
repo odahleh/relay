@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 (2026-12-26)
+
+**Security.** A reviewer who had not seen the code before went over 0.3.1.
+
+- Somebody who can push could write a finished turn of yours back into the log as if it were still open. Your agent then "continued" it, and pushed commits and files you had not pushed yourself. A turn is now only continued if your own machine remembers it as open.
+- Hooks that are files in the project were still run when git reached them by an absolute path or a link.
+- A `.gitattributes` that is a link could make a push hang.
+
+**Fixed**
+
+- An answer of several lines, pasted into the terminal, was sent without its last line. It is now sent when you press Enter.
+- After somebody deleted a relay that was waiting for an answer, the next question could not be answered in the terminal.
+
 ## 0.3.1 (2026-12-26)
 
 **Security.** A third review of the same code. Each attack is a test.
