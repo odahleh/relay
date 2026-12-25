@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 from . import __version__
-from .gitutil import RelayError, relay_cmd
+from .gitutil import RelayError, git, relay_cmd
 
 
 def _measure(path: str | None) -> str:
@@ -104,6 +105,13 @@ def _hook() -> int:
     return 0
 
 
+def _units(text: str) -> int:
+    m = re.fullmatch(r"([0-9][0-9_,]*(?:\.[0-9]+)?)([kKmM]?)", text.strip())
+    if not m:
+        raise argparse.ArgumentTypeError("give a number of units, such as 400000, 400k or 1.5m")
+    return int(float(re.sub("[_,]", "", m[1])) * {"": 1, "k": 1_000, "m": 1_000_000}[m[2].lower()])
+
+
 def _agent_command(args) -> str:
     from .core import Relay
 
@@ -125,30 +133,31 @@ def _agent_command(args) -> str:
     return end(notes)
 
 
-def _find_relay(relay) -> str:
+def _find_relay(relay) -> None:
     """Someone who joined by listener is rarely on the relay's branch: point the command at the relay anyway."""
     from .listen import remote_states
     from .store import Store
 
     states = remote_states(relay.repo)
     if relay.repo.branch in states:
-        return ""
+        return
     live = {b: s for b, s in states.items() if s.get("status", "active") != "done"}
+    if not live and states:  # the one that ended last
+        live = dict([max(states.items(), key=lambda x: ((x[1].get("handoffs") or [{}])[-1].get("ts") or ""))])
     if len(live) == 1:
         relay.repo.branch = next(iter(live))
         relay.store = Store(relay.repo)
-        return ""
+        return
     if live:
         rows = "\n".join(f"  {b}: {s.get('goal', '')[:80]}" for b, s in sorted(live.items()))
         raise RelayError(f"several relays are running here; switch to the branch of the one you mean:\n{rows}")
     if not (relay.store.wt / ".git").exists():
         raise RelayError('no relay is running here. To start one, run: ' + relay_cmd() + ' up "<goal>"')
-    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="relay", description="One coding task, shared by your whole team's agents.")
-    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("-v", "--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("mcp", help="run the MCP server over stdio (default)")
     sub.add_parser("status", help="show the relay on the current branch")
@@ -160,8 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("reason", nargs="?", default="")
     sub.add_parser("hook", help="Claude Code hook handler (reads hook JSON on stdin)")
     up = sub.add_parser("up", help="set this project up and wait for turns: the one command you need")
-    up.add_argument("goal", nargs="?", default="", help="start a relay for this right away (leave it out to wait for other people's)")
-    up.add_argument("--turn", type=int, metavar="UNITS", help="with a goal: the turn size, in input-token equivalents (default 400000)")
+    up.add_argument("goal", nargs="*", help="start a relay for this right away (leave it out to wait for other people's)")
+    up.add_argument("--turn", type=_units, metavar="UNITS", help="with a goal: the turn size, in input-token equivalents such as 400k (the default)")
     listener = sub.add_parser("listen", help="pick up relays automatically when it is your turn (no setup checks)")
     for ls in (up, listener):
         ls.add_argument("--once", action="store_true", help="check once and exit")
@@ -177,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         ls.add_argument("--agent", metavar="AGENT", help="which agent takes your turns: claude, codex, or the command of any other, such as 'my-agent run' (default: Claude Code if you are signed in to it, else Codex)")
         ls.add_argument("--allow", action="append", default=[], metavar="CMD", help="Claude Code only: a shell command unattended agents may run, such as 'npm test' (repeatable)")
         ls.add_argument("--setup", default="", metavar="CMD", help="shell command to run in the agent's own folder before each of your turns, such as 'npm ci'. It is a fresh checkout, without ignored files; yours is in $RELAY_MAIN")
-        ls.add_argument("--max-turn", type=int, default=2_000_000, metavar="UNITS", help="the most your agent spends on one turn, whatever turn size the relay has (default 2000000)")
+        ls.add_argument("--max-turn", type=_units, default=2_000_000, metavar="UNITS", help="the most your agent spends on one turn, whatever turn size the relay has (default 2000000)")
         ls.add_argument("--agent-args", "--claude-args", default="", help="extra arguments passed to the agent, as one quoted string")
     # For agents without MCP: the same tools as shell commands.
     begin = sub.add_parser("start", help="(for agents) start a relay and drive it. People: use `relay up \"<goal>\"`")
@@ -193,7 +202,13 @@ def main(argv: list[str] | None = None) -> int:
     rec = sub.add_parser("recall", help="(for agents) search the log and cached findings")
     rec.add_argument("query", nargs="?", default="")
     rec.add_argument("--id", default="", help="read one stored output in full")
+    if (sys.argv[1:] if argv is None else argv)[:1] == ["help"]:
+        argv = ["--help"]
     args = parser.parse_args(argv)
+    if args.cmd not in (None, "mcp"):
+        for stream in (sys.stdout, sys.stderr):  # a terminal that cannot show ✓ must not stop relay
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="replace", line_buffering=True)
 
     if args.cmd is None and sys.stdin.isatty():  # a person typed `relay`; agents start the server with no terminal
         parser.print_help()
@@ -222,15 +237,21 @@ def main(argv: list[str] | None = None) -> int:
             if args.cmd == "up":
                 from .up import setup
 
+                args.goal = " ".join(args.goal).strip()
+                if args.turn is not None and not args.goal:
+                    raise RelayError(f'--turn is for starting a relay: {relay_cmd()} up "<goal>" --turn ...')
                 opts.agent = setup(agent=args.agent, starting=bool(args.goal))
                 if not opts.agent:
                     return 1
                 if args.goal:
-                    print(f"\nStarted a relay on `{kick_off(args.goal, args.turn)}`. Teammates join by running this in their clone:\n\n  {relay_cmd()} up\n")
+                    print(f"\nStarted a relay on `{kick_off(args.goal, args.turn)}`. Teammates join by running this in their clone:\n\n  {relay_cmd()} up\n\nLeave this running.")
             return listen(opts, once=args.once, started=args.cmd == "up" and bool(args.goal))
         except RelayError as e:
             print(f"relay: {e}", file=sys.stderr)
             return 1
+        except KeyboardInterrupt:
+            print("\nStopped.", file=sys.stderr)
+            return 130
     try:
         if args.cmd == "measure":
             print(_measure(args.transcript))
@@ -238,15 +259,19 @@ def main(argv: list[str] | None = None) -> int:
         from .core import Relay
 
         if args.cmd in ("start", "pickup", "checkpoint", "end", "recall"):
-            print(_agent_command(args))
-            return 0
+            said = _agent_command(args)
+            print(said)
+            return 1 if said.startswith("NOT ENDED") else 0
         relay = Relay(resolve=False)  # a person's command is never the driving agent's session
-        if args.cmd in ("status", "say"):
-            note = _find_relay(relay)
-            if note:
-                print(note)
+        _find_relay(relay)
         if args.cmd == "pass":
-            print(relay.pass_turn(args.reason))
+            from .listen import dedicated, workdir
+
+            # Passing a turn commits what is unfinished, so do it where that branch is checked out.
+            wd = workdir(relay.repo, relay.repo.branch)
+            print(Relay(str(wd), resolve=False).pass_turn(args.reason, alone=True))
+            if dedicated(wd):  # leave the branch free to be checked out
+                git(wd, "switch", "-q", "--detach", check=False)
         else:
             print(relay.status() if args.cmd == "status" else relay.say(args.message))
         return 0

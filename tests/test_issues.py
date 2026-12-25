@@ -182,7 +182,7 @@ def test_listener_events_go_to_a_file_and_a_command(world, monkeypatch):  # #9
     said = []
     run_once(Repo(str(world.b)), Options(on_event=f"cat >> {sink}; echo \"$RELAY_EVENT\" >> {sink}.names"), say=said.append)
     assert state_of(world)["status"] == "parked"
-    assert "needs a human. Its question:\nwhich colour?" in said[-1]  # the question, not just "parked"
+    assert "needs a human. Its question:\n\nwhich colour?" in said[-1]  # the question, not just "parked"
     names = (world.tmp / "events.out.names").read_text().split()
     assert names == ["started", "parked"]
     events = [json.loads(l) for l in sink.read_text().splitlines()]

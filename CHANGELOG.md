@@ -8,6 +8,16 @@
 
 - `--setup "npm ci"` prepares the agent's own folder, which is now kept between turns, and `--max-turn` limits what your agent spends on one turn. Submodules are checked out.
 
+From about 60 untidy first runs.
+
+- When an agent asks a question, the terminal says how to answer it, also after a restart. A finished relay shows its summary and how to look at the code.
+- Ctrl-C while a relay is starting leaves nothing behind.
+- `relay pass` works from any branch, and gives a turn you drove yourself to your own listener when you are alone.
+- A push or commit that is refused gives the real reason, in the terminal too, instead of calling everything a conflict.
+- Starting a relay on a branch whose relay is finished makes a new branch.
+- A goal that is too long is refused instead of cut, and `start` lists uncommitted work it would commit.
+- `relay up fix the login page` works without quotes, and `--turn` accepts `400k`.
+
 From an outside review before the first public release.
 
 - On a GitHub thread, only people who can push to the repository steer the agent. Before, a stranger whose login matched a member's git name could.

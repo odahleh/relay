@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import codex
-from .core import Relay
-from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, stop_group
+from .core import MAX_GOAL, Relay
+from .gitutil import RelayError, git, note_process, noted_process, now_iso, parse_ts, relay_cmd, stop_group
 from .store import NAME, Repo, Store, checked, own_case, safe_name
 from .thread import flush_outbox
 
@@ -308,7 +308,12 @@ def kick_off(goal: str, turn: int | None = None) -> str:
     repo = Repo()
     if repo.dirty():
         raise RelayError("you have uncommitted changes, and a relay would commit them. Commit or stash them first.")
+    if len(goal) > MAX_GOAL:
+        raise RelayError(f"the goal is {len(goal)} characters and the limit is {MAX_GOAL}. Put it in a file in the repository and start with: Do what TASK.md says")
     before, head, made, said = repo.branch, repo.head(), "", ""
+    theirs = git(repo.top, "ls-remote", "--heads", "origin", f"refs/heads/relay-log/{before}", check=False)
+    ours = git(repo.top, "show-ref", "-q", f"relay-log/{before}", check=False)
+    had_log = theirs.returncode != 0 or bool(theirs.stdout.strip()) or ours.returncode == 0  # then it is not ours to take back
     try:
         said = Relay(resolve=False).start(goal, quantum_units=turn)
         relay = Relay(resolve=False)
@@ -319,11 +324,13 @@ def kick_off(goal: str, turn: int | None = None) -> str:
         if not there or state.get("driver") or state.get("next") != relay.me:
             why = [x for x in said.splitlines() if x.startswith(("Warning:", "- "))]
             raise RelayError("the relay could not be started, because it did not reach `origin`.\n" + "\n".join(why[-3:]))
-    except RelayError:
+    except BaseException:  # also Ctrl-C: leave nothing half-started behind
         made = made or Repo().branch
         if before and made != before:
             git(repo.top, "switch", "-q", before, check=False)
             _discard(repo, made, head)
+        elif before and not had_log:
+            _discard(repo, before, "")
         raise
     if before and before != made:
         git(repo.top, "switch", "-q", before)  # leave the person's checkout as it was; the agent gets its own
@@ -514,13 +521,17 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         # Uncommitted changes are expected when continuing my own unattended turn.
         if not resume and git(wd, "status", "--porcelain").stdout.strip():
             if not dedicated(wd):
-                emit("skipped", branch, f"{reason}, but {wd} has uncommitted changes; leaving it alone")
+                if info.get("told_dirty") != state.get("stretch"):
+                    emit("skipped", branch, f"{reason}, but {wd} has uncommitted changes. Commit or stash them, and the agent starts by itself.")
+                    info["told_dirty"] = state.get("stretch")
+                    repo.save_local(loc)
                 return 0
             # Leftovers from a turn of mine that was interrupted and taken over. Keep them, out of the way.
             git(wd, "stash", "push", "-q", "-u", "-m", "relay: left over from an interrupted turn")
             emit("stashed", branch, f"stashed leftovers from an interrupted turn in {wd}")
         # The same situation as the last time I acted means the agent made no progress.
-        key = f"{len(state.get('checkpoints', []))}:{len(state.get('handoffs', []))}:{status}:{replies}"
+        saved = sum(c.get("code_committed") is not False for c in state.get("checkpoints") or [])
+        key = f"{saved}:{len(state.get('handoffs', []))}:{status}:{replies}"
         if info.get("key") != key:
             info.update(key=key, tries=0)
         if info["tries"] >= opts.max_stalls:
@@ -623,10 +634,13 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     status_after = after.get("status", "active")
     last = (after.get("handoffs") or [{}])[-1]
     mine_last = last.get("from") == me and last.get("checkpoint", 0) > len(state.get("checkpoints", []))
+    cps = after.get("checkpoints") or [{}]
+    if cps[-1].get("problem") and len(cps) > len(state.get("checkpoints") or []):
+        emit("warning", branch, cps[-1]["problem"])
     if status_after == "parked" and mine_last:
-        emit("parked", branch, "the agent needs a human. Its question:\n" + (last.get("notes") or ""), question=last.get("notes") or "", exit_code=code)
+        emit("parked", branch, f"the agent needs a human. Its question:\n\n{last.get('notes') or ''}\n\n{how_to_answer(after)}\n", question=last.get("notes") or "", exit_code=code)
     elif status_after == "done":
-        emit("finished", branch, f"agent exited ({code}); the relay is finished. The code is on `{branch}`.", exit_code=code)
+        emit("finished", branch, f"the relay is finished.\n\n{last.get('notes') or ''}\n\nThe code is on `{branch}`. To look at it: git switch {branch}\n", exit_code=code)
         loc = repo.local()
         loc.setdefault("listen", {}).setdefault(branch, {})["told_done"] = True
         repo.save_local(loc)
@@ -636,6 +650,11 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         why = f": {last_line(output)}" if code and last_line(output) else ""
         emit("exited", branch, f"agent exited ({code}){why}; relay is {status_after}, {who}", exit_code=code)
     return 1
+
+
+def how_to_answer(state: dict) -> str:
+    url = (state.get("thread") or {}).get("url")
+    return f"Answer in the thread: {url}" if url else f'Answer from another terminal in this project: {relay_cmd()} say "<your answer>"'
 
 
 def _say(message: str) -> None:

@@ -7,7 +7,7 @@ import os
 import shlex
 
 from .gitutil import SOURCE, RelayError, git, relay_cmd, run
-from .listen import AGENTS, about, remote_states
+from .listen import AGENTS, about, how_to_answer, remote_states
 from .store import Repo, _has
 
 
@@ -46,11 +46,14 @@ def setup(say=print, agent: str | None = None, starting: bool = False) -> str:
     if not repo.head():
         return stop("repo", "no commits yet", 'git add -A && git commit -m "First commit"')
     if not repo.has_remote:
-        return stop("repo", "no `origin` remote, and that is how relay reaches your teammates", "git remote add origin <url>")
+        others = git(repo.top, "remote").stdout.split()
+        return stop("repo", "no `origin` remote, and that is how relay reaches your teammates", f"git remote rename {others[0]} origin" if others else "git remote add origin <url>")
     p = git(repo.top, "ls-remote", "-q", "--heads", "origin", check=False)
     if p.returncode != 0:
         why = (p.stderr.strip().splitlines() or ["no details"])[0][:200]
         return stop("repo", f"cannot reach `origin`: {why}", "check your connection and your access to the repository")
+    if not p.stdout.strip():
+        return stop("repo", "`origin` is empty, so a teammate's clone would be too", "git push -u origin HEAD")
     if git(repo.top, "var", "GIT_COMMITTER_IDENT", check=False).returncode != 0:
         return stop("repo", "git does not know who you are, so it cannot commit", 'git config --global user.name "Your Name" && git config --global user.email you@example.com')
     p = git(repo.top, "push", "--dry-run", "--no-verify", "-q", "origin", "HEAD:refs/heads/relay-access-check", check=False)
@@ -102,10 +105,19 @@ def setup(say=print, agent: str | None = None, starting: bool = False) -> str:
     live = {b: s for b, s in remote_states(repo).items() if s.get("status", "active") != "done"}
     say("")
     for branch, state in sorted(live.items()):
+        if state.get("status") == "parked":
+            notes = ((state.get("handoffs") or [{}])[-1].get("notes") or "").strip()
+            say(f"Waiting for an answer: {state.get('goal', '')[:80]} ({branch})\n\n{notes}\n\n{how_to_answer(state)}\n")
+            continue
+        listening = repo.local().get("listen", {}).get(branch, {}).get("session")
+        if state.get("driver") == me and state.get("driver_session") != (listening or ""):
+            say(f"You are driving this in another session: {state.get('goal', '')[:80]} ({branch})\n  To continue it here instead: {relay_cmd()} pass")
+            continue
         who = f"@{state['driver']} is driving" if state.get("driver") else f"waiting for @{state['next']}" if state.get("next") else "nobody is driving"
         say(f"Running now: {state.get('goal', '')[:80]} ({branch}, {who})")
     if not live and not starting:
         how = f"open {agent} in this project and say:\n\n  Start a relay: <what you want done>\n\nor " if not custom else ""
         say(f'Ready. To start a relay, {how}run:\n\n  {relay_cmd()} up "<what you want done>"\n')
-    say("Leave this running and turns come to you.")
+    if not starting:
+        say("Leave this running and turns come to you.")
     return agent

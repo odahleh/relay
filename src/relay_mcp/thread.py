@@ -12,7 +12,7 @@ import re
 import uuid
 from shutil import which
 
-from .gitutil import RelayError, now_iso, run
+from .gitutil import RelayError, now_iso, relay_cmd, run
 
 _can_push: dict[tuple[str, str], bool] = {}
 
@@ -29,7 +29,7 @@ class LocalThread:
         self.dir = store.wt / "thread"
 
     def describe(self) -> str:
-        return "local thread (teammates write with `relay say \"…\"`, read with `relay status`)"
+        return f"local thread (teammates write with `{relay_cmd()} say \"…\"`, read with `{relay_cmd()} status`)"
 
     def _rows(self) -> list[dict]:
         rows = []

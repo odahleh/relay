@@ -33,6 +33,10 @@ if plan == "crash-midturn":
 if plan == "die-midturn":  # the machine goes away without a word
     (wd / "app.py").open("a").write("# lost work\n")
     sys.exit(0)
+if plan == "blocked-commit":
+    (wd / "app.py").open("a").write("# too long\n")
+    print(Relay(str(wd)).checkpoint("tried"))
+    sys.exit(0)
 if plan == "work-handoff":
     with (wd / "app.py").open("a") as f:
         f.write(f"# turn by {os.environ['RELAY_USER']}\n")
