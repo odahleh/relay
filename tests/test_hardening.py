@@ -65,7 +65,7 @@ def test_losing_a_race_does_not_wedge_the_clone(world):
     with pytest.raises(RelayError, match="got there first"):
         err = bob.store.commit("relay: pickup by bob", push=True)
         raise RelayError(err or "")
-    assert "Driver: @alice" in world.as_("bob").status()  # works again straight away, and alice's pickup stands
+    assert "@alice's agent is working" in world.as_("bob").status()  # works again straight away, and alice's pickup stands
     with pytest.raises(RelayError, match="@alice is driving"):
         world.as_("bob").pickup()
 

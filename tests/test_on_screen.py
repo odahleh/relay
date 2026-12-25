@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from relay_mcp.core import shares
 from relay_mcp.gitutil import plain
 from relay_mcp.listen import Options, emitter, what_now
 from relay_mcp.store import Repo
@@ -34,3 +35,28 @@ def test_a_finished_relay_links_to_the_pull_request_form(world, url):
 def test_no_link_when_it_is_not_on_github(world):
     out = what_now(Repo(str(world.a)), "relay/x")
     assert "http" not in out and "git switch relay/x" in out
+
+
+def test_shares():
+    assert shares({"a": {"spent": 750_000}, "b": {"spent": 250_000}, "c": {}}) == "1.00M units (@a 75%, @b 25%)"
+    assert shares({"a": {"spent": 1000}}) == "1k units, all by @a"
+    assert shares({"a": {"spent": "x"}, "b": {}}) == "nothing yet"
+
+
+def test_status_says_what_who_and_how_far(world):
+    sh(world.a, "git", "switch", "-q", "-c", "feature/s")
+    alice = world.as_("alice")
+    alice.start("Ship\nit", teammates=["bob"], quantum_units=1000)
+    alice.checkpoint("wrote the parser")
+    out = alice.status()
+    assert out.startswith("Ship it\n") and "@alice's agent is working, for" in out and "@alice → @bob, 1k units each" in out
+    assert "s ago  @alice: wrote the parser" in out
+    alice.say("use tabs")
+    assert "Messages from people:\n  @alice: use tabs" in alice.status() and "Checkpoint" not in alice.status()
+    alice.handoff("n")
+    assert "waiting for @bob to pick up" in alice.status()
+    sh(world.b, "git", "fetch", "-q"); sh(world.b, "git", "switch", "-q", "feature/s")
+    bob = world.as_("bob")
+    bob.pickup()
+    bob.finish("done")
+    assert "Now:    finished" in bob.status()

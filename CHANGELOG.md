@@ -5,6 +5,7 @@
 - **Security:** text from the shared log can no longer control your terminal. Control codes in a teammate's summary, message or question are removed before they are printed.
 - Joining a relay shows what its task is, before your agent spends anything on it.
 - A finished relay links to GitHub's pull request form, ready to send.
+- `relay status` is in plain words: the task, who is on it, the last steps, what people said, and who spent how much. A finished relay says how the team shared the cost.
 
 ## 0.2.0 (2026-12-25)
 

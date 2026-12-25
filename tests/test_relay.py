@@ -216,10 +216,10 @@ def test_full_relay_between_two_people(world):
     assert "Checkpoint 3 saved" in out and "Budget: 0% used" in out
 
     status = world.as_("bob", tb).status()
-    assert "@alice: spent 10k of 10k units" in status and "Driver: @bob" in status
+    assert "@alice has a budget of 10k and used 100%" in status and "@bob's agent is working" in status
 
     # Alice (not driving) can still watch.
-    assert "Driver: @bob" in world.as_("alice").status()
+    assert "@bob's agent is working" in world.as_("alice").status()
 
 
 def test_hook_nudges_once_when_budget_crossed(world, capsys, monkeypatch):

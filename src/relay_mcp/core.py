@@ -59,6 +59,22 @@ def own_thread(top, repo) -> bool:
     return isinstance(repo, str) and bool(repo) and repo.lower() == _names[key].lower()
 
 
+def _ago(ts: str | None) -> str:
+    """How long ago, as a person would say it."""
+    s = max(0, time.time() - parse_ts(ts or "").timestamp())
+    return "a while" if not ts else f"{s:.0f} s" if s < 90 else f"{s / 60:.0f} min" if s < 5400 else f"{s / 3600:.0f} h" if s < 172800 else f"{s / 86400:.0f} days"
+
+
+def shares(people: dict) -> str:
+    """What the task cost and how the team shared it."""
+    spent = {k: p["spent"] for k, p in people.items() if isinstance(p.get("spent"), (int, float))}
+    total = sum(spent.values())
+    if not total:
+        return "nothing yet"
+    each = [f"@{k} {n / total:.0%}" for k, n in sorted(spent.items(), key=lambda x: -x[1]) if n]
+    return f"{fmt(total)} units" + (f" ({', '.join(each)})" if len(each) > 1 else f", all by {each[0].split()[0]}")
+
+
 def _short(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -1098,32 +1114,30 @@ class Relay:
     # -- status -------------------------------------------------------------
     def status(self) -> str:
         state = self._load()
-        driver = f"@{state['driver']} (since {state.get('driver_since')})" if state.get("driver") else "nobody"
-        if not state.get("driver") and state.get("next"):
-            driver += f" — handed to @{state['next']}"
+        kind, who, nxt = state.get("status", "active"), state.get("driver"), state.get("next")
+        now = (
+            "finished" if kind == "done" else "waiting for a human to answer (see below)" if kind == "parked"
+            else f"@{who}'s agent is working, for {_ago(state.get('driver_since'))} now" if who
+            else f"waiting for @{nxt} to pick up, for {_ago(state.get('handoff_at'))} now" if nxt else "waiting for whoever is free"
+        )
+        order = " → ".join("@" + x for x in state.get("rotation", []))
+        live, _ = self.spent() if who == self.me else (None, None)
+        people = {k: {**p, "spent": live if k == self.me and live is not None else p.get("spent")} for k, p in state["people"].items()}
         out = [
-            f"Relay on `{state['branch']}`: {state['goal']}",
-            f"Driver: {driver} · stretch {state['stretch']} · you are @{self.me}",
-            *([f"State: {state['status']}"] if state.get("status", "active") != "active" else []),
-            *(
-                [
-                    f"Round robin: {fmt(state['quantum'])} units per turn, order " + " → ".join("@" + x for x in state.get("rotation", []))
-                    + (" (open: anyone running `relay up` here joins)" if state.get("open") else "")
-                ]
-                if state.get("quantum") else []
-            ),
+            " ".join(state["goal"].split()) if len(state["goal"]) <= 600 else _short(state["goal"], 600),
+            "",
+            f"Branch: {state['branch']}",
+            f"Now:    {now}",
+            *([f"Turns:  {order}, {fmt(state['quantum'])} units each" + (". Anyone running `relay up` here joins" if state.get("open") else "")] if state.get("quantum") else []),
+            f"Spent:  {shares(people)}",
+            *[f"        @{k} has a budget of {fmt(p['budget'])} and used {(p.get('spent') or 0) / p['budget']:.0%}" for k, p in people.items() if p.get("budget")],
             f"Thread: {self._thread(state).describe()}",
-            "People:",
         ]
-        live, _ = self.spent() if state.get("driver") == self.me else (None, None)
-        for login, p in state["people"].items():
-            spent = live if (login == self.me and live is not None) else p.get("spent")
-            budget = p.get("budget")
-            pct = f" ({spent / budget:.0%})" if budget and spent is not None else ""
-            out.append(f"  @{login}: spent {fmt(spent or 0)}{' of ' + fmt(budget) if budget else ''} units{pct}")
+        if state["checkpoints"]:
+            out += ["", "Last steps:"]
         for c in state["checkpoints"][-5:]:
             flag = " (code NOT committed)" if c.get("code_committed") is False else " (code NOT pushed)" if c.get("code_pushed") is False else ""
-            out.append(f"  checkpoint {c['n']} [{c['ts']}] @{c['driver']} `{(c.get('code_sha') or '')[:7]}` {c['summary']}{flag}")
+            out.append(f"  {_ago(c.get('ts')) + ' ago':>12}  @{c['driver']}: {_short(c['summary'], 200)}{flag}")
         last = state["handoffs"][-1] if state.get("handoffs") else None
         if last and not state.get("driver") and state.get("status") != "done":
             label = f"Question from @{last['from']}'s agent" if state.get("status") == "parked" else f"Handoff notes from @{last['from']}"
@@ -1140,18 +1154,12 @@ class Relay:
         waiting = sum(1 for o in self.repo.outbox() if o.get("branch") == self.repo.branch)
         if waiting:
             out.append(f"NOT POSTED: {waiting} update(s) have not reached the thread yet.")
-        stats = state.get("stats", {})
-        if stats.get("raw_chars"):
-            out.append(
-                f"Log: {stats['events']} events, ≈{fmt(stats['raw_chars'] / 4)} tokens raw, "
-                f"≈{fmt(stats['stored_chars'] / 4)} inline after stubbing."
-            )
         th = self._thread(state)
         if isinstance(th, LocalThread):
-            rows = th._rows()[-6:]
+            rows = [r for r in th._rows() if not r.get("bot")][-6:]  # what agents post is in the steps above
             if rows:
-                out.append("Recent thread:")
-                out += [f"  @{r['author']}{' (agent)' if r.get('bot') else ''}: {' '.join(r['body'].split())[:600]}" for r in rows]
+                out += ["", "Messages from people:"]
+                out += [f"  @{r['author']}: {' '.join(r['body'].split())[:600]}" for r in rows]
         return "\n".join(out)
 
     def say(self, message: str) -> str:
