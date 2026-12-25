@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-25)
 
+- An agent that fails twice in a row, for any reason, passes its turn to the next person. The relay only stops for a human when everyone's agent has failed.
 - Works with Codex (`relay up --agent codex`) and with any agent that has a shell (`relay up --agent "<command>"`), alongside Claude Code in the same relay.
 - `relay up "<goal>"` sets up and starts a relay in one command. `--allow "npm test"` lets unattended Claude Code agents run a command.
 

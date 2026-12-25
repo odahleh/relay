@@ -54,6 +54,7 @@ LIMIT_RE = re.compile(
 )
 # What it prints when nobody is signed in on this machine. Also only checked on a failed run.
 AUTH_RE = re.compile(r"failed to authenticate|not logged in|please run /login|invalid api key|authentication_error|oauth (?:session|token) (?:has )?(?:expired|revoked)", re.I)
+FAILED = "has an agent that keeps failing"
 RESUME_PROMPT = (
     "You stopped before handing off, and you are still driving this relay with no human watching. "
     "Call the relay pickup tool to see where things stand, then continue the task. Finish by calling "
@@ -491,6 +492,20 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         info["tries"] = info.get("tries", 0) + 1 if info.get("key") == key else 1
         info["key"] = key
         if info["tries"] > opts.max_stalls:
+            if info.get("failed") and status == "active" and not info.get("gave_up"):
+                # The agent did not get stuck, it broke, perhaps on a usage limit worded in a new way. Someone else's may work.
+                failed = set()
+                for h in reversed(state.get("handoffs") or []):
+                    if FAILED not in (h.get("notes") or ""):
+                        break
+                    failed.add(h.get("from"))
+                if me not in failed:  # otherwise it has been around, and nobody's agent works
+                    try:
+                        out = Relay(str(wd), resolve=False).pass_turn(FAILED, opts.cooldown)
+                        emit("failing", branch, f"your agent failed {opts.max_stalls} times. {out.splitlines()[0]} Sitting out for {opts.cooldown // 60} min. See {repo.relay_dir / 'listen' / (safe_name(branch) + '.log')}")
+                        return 0
+                    except RelayError:
+                        pass  # nobody to pass to: ask for a human
             if not info.get("gave_up"):
                 emit("stalled", branch, f"the agent ran {opts.max_stalls} times without progress; stopping and asking for a human")
                 if status != "parked":
@@ -522,6 +537,9 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
     with log_path.open(errors="replace") as f:
         f.seek(log_from)
         output = f.read()
+    loc = repo.local()
+    loc.setdefault("listen", {}).setdefault(branch, {})["failed"] = info["failed"] = code != 0
+    repo.save_local(loc)
     if UNTRUSTED in output and not info.get("warned_trust"):
         emit(
             "warning", branch,

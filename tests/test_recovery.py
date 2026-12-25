@@ -235,3 +235,32 @@ def test_an_unattended_agent_does_not_waste_a_handoff(world, monkeypatch):
     ta.say("hi", usage={"input_tokens": 1000, "output_tokens": 0})
     assert "NOT ENDED: only 10%" in world.as_("alice", ta).handoff("one step done")
     assert "Handed off" in world.as_("alice", ta).handoff("the user asked for it")
+
+
+def test_an_agent_that_keeps_failing_passes_the_turn(world, monkeypatch):
+    start_round_robin(world)
+    for _ in range(2):
+        assert listen_as(world, monkeypatch, "bob", "crash")[0] == 1
+    n, said = listen_as(world, monkeypatch, "bob", "crash")
+    assert n == 0 and "failed 2 times" in said[-1] and "Passed to @alice" in said[-1]
+    assert state_of(world)["status"] == "active"
+    assert listen_as(world, monkeypatch, "alice", "finish")[0] == 1
+    assert state_of(world)["status"] == "done"
+
+
+def test_an_agent_that_keeps_failing_midturn_passes_its_work_on(world, monkeypatch):
+    start_round_robin(world)
+    for _ in range(4):  # picks up, then two failed tries at continuing, then passes
+        listen_as(world, monkeypatch, "bob", "crash-midturn")
+    st = state_of(world)
+    assert st["status"] == "active" and st["next"] == "alice" and not st["driver"]
+    assert "half-done" in sh(world.remote, "git", "show", "feature/rr:app.py")
+
+
+def test_a_human_is_asked_once_everyones_agent_fails(world, monkeypatch):
+    start_round_robin(world)
+    for _ in range(3):
+        for who in ("bob", "alice"):
+            for _ in range(3):
+                listen_as(world, monkeypatch, who, "crash", cooldown=0)
+    assert state_of(world)["status"] == "parked"
