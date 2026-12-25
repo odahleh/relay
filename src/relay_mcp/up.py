@@ -29,7 +29,27 @@ def _add_tools(agent: str, top) -> str:
     return (p.stderr or p.stdout).strip()[:300] or "no details" if p.returncode else ""
 
 
-def setup(say=print, agent: str | None = None, starting: bool = False) -> str:
+def project_commands(top) -> tuple[str, str]:
+    """What installs and tests this project, going by its files: (install, test), either may be ""."""
+    has = lambda name: (top / name).exists()  # noqa: E731
+    if has("package.json"):
+        try:
+            tests = "test" in (json.loads((top / "package.json").read_text()).get("scripts") or {})
+        except (ValueError, AttributeError, OSError):
+            tests = False
+        for lock, tool, install in (("pnpm-lock.yaml", "pnpm", "pnpm install"), ("yarn.lock", "yarn", "yarn install"), ("bun.lock", "bun", "bun install"), ("package-lock.json", "npm", "npm ci")):
+            if has(lock):
+                return install, f"{tool} test" if tests else ""
+        return "npm install", "npm test" if tests else ""
+    if has("uv.lock"):
+        return "", "uv run pytest"
+    for name, test in (("Cargo.toml", "cargo test"), ("go.mod", "go test"), ("Makefile", "make test"), ("pyproject.toml", "pytest")):
+        if has(name):
+            return "", test
+    return "", ""
+
+
+def setup(say=print, agent: str | None = None, starting: bool = False, allow=(), prepare: str = "") -> str:
     """Print one line per check. Returns the agent that will take turns, or "" when something has to be fixed first."""
 
     def ok(label: str, text: str) -> None:
@@ -101,6 +121,14 @@ def setup(say=print, agent: str | None = None, starting: bool = False) -> str:
             return stop("tools", f"could not add relay to {AGENTS[a][0]}: {why}", f"{a} mcp add relay {env}-- uvx --from {SOURCE} relay mcp")
         if not why:
             ok("tools", f"added relay to {AGENTS[a][0]}" + (", for you, in this project" if a == "claude" else ""))
+
+    if agent == "claude":  # the one thing people find out too late
+        install, test = project_commands(repo.top)
+        if allow:
+            ok("may", "edit files, and run " + ", ".join(allow))
+        else:
+            tip = (f'--setup "{install}" ' if install and not prepare else "") + f'--allow "{test or "<command>"}"'
+            ok("may", f"edit files, but not run your tests. To let it: {relay_cmd()} up {tip}")
 
     live = {b: s for b, s in remote_states(repo).items() if s.get("status", "active") != "done"}
     say("")

@@ -68,6 +68,7 @@ LOCAL_REF = "refs/heads/relay-log/"
 @dataclass
 class Options:
     interval: int = 30
+    live_interval: int = 6  # while a relay I am in is running: most of the wait between two turns is this
     grace: int = 600  # seconds to wait for the assigned person before the next in line steps in
     timeout: int = 7200  # longest a single unattended run may last
     permission_mode: str = "acceptEdits"
@@ -125,6 +126,9 @@ def last_line(output: str) -> str:
     return lines[-1][:200] if lines else ""
 
 
+_states: dict[tuple, tuple[str, dict]] = {}
+
+
 def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
     """state.json of every relay in this repository, by feature branch. on_fetch hears the fetch error, or ""."""
     prefix, me = LOCAL_REF, repo.me()
@@ -133,9 +137,15 @@ def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
         if on_fetch:
             on_fetch(last_line(p.stderr) or "git fetch failed" if p.returncode else "")
         prefix = LOG_REF
-    refs = git(repo.top, "for-each-ref", "--format=%(refname)", prefix, check=False).stdout.split()
+    rows = git(repo.top, "for-each-ref", "--format=%(refname) %(objectname)", prefix, check=False).stdout.splitlines()
     states = {}
-    for ref in refs:
+    for gone in [k for k in _states if k[0] == str(repo.top) and k[1].startswith(prefix) and k[1] not in {r.split(" ")[0] for r in rows}]:
+        del _states[gone]
+    for ref, sha in (r.split(" ") for r in rows):
+        hit = _states.get((str(repo.top), ref, me))
+        if hit and hit[0] == sha:
+            states[ref[len(prefix):]] = copy.deepcopy(hit[1])
+            continue
         p = git(repo.top, "show", f"{ref}:state.json", check=False)
         if p.returncode != 0:
             continue
@@ -150,6 +160,7 @@ def remote_states(repo: Repo, on_fetch=None, on_bad=None) -> dict[str, dict]:
             for who in (n[len("joins/"):-len(".json")] for n in names if n.endswith(".json")):
                 if NAME.fullmatch(who) and who not in state.setdefault("rotation", []):
                     state["rotation"].append(who)
+        _states[(str(repo.top), ref, me)] = (sha, copy.deepcopy(state))
         states[ref[len(prefix):]] = state
     return states
 
@@ -253,7 +264,7 @@ def dedicated(wd: Path) -> bool:
     return (home / "work").resolve() in wd.resolve().parents
 
 
-def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str, expect: str = "", pid_path: Path | None = None) -> int:
+def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, log_path: Path, me: str, expect: str = "", pid_path: Path | None = None, tick=None) -> int:
     # Do not leak this process's own agent session into the child.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_THREAD", "CODEX_SANDBOX")) or k == "CLAUDE_CONFIG_DIR"}
     ours = {
@@ -300,7 +311,15 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
             try:
                 if pid_path:
                     note_process(pid_path, child.pid)
-                return child.wait(timeout=opts.timeout)
+                end = time.time() + opts.timeout
+                while True:
+                    try:
+                        return child.wait(timeout=min(2, max(0.01, end - time.time())))
+                    except subprocess.TimeoutExpired:
+                        if time.time() >= end:
+                            raise
+                        if tick:
+                            tick()
             except BaseException:  # too long, or the listener is being stopped: do not leave it running
                 stop_group(child.pid)
                 child.kill()
@@ -315,6 +334,29 @@ def launch(wd: Path, prompt: str, session_id: str, resume: bool, opts: Options, 
         except FileNotFoundError:
             log.write(f"\n=== `{cmd[0]}` not found\n")
             return 127
+
+
+def _progress(repo: Repo, branch: str, state: dict, emit):
+    """Show each checkpoint of my own agent as it lands. Reads the log's local checkout: no git, no network."""
+    path = repo.relay_dir / "wt" / safe_name(branch) / "state.json"
+    shown, began = [len(state.get("checkpoints") or [])], time.time()
+
+    def tick() -> None:
+        try:
+            now = json.loads(path.read_text())
+            cps = now["checkpoints"] if now.get("driver") else []  # the one that ends a turn is reported as its ending
+        except (OSError, ValueError, KeyError):
+            return
+        for c in cps[shown[0]:]:
+            emit("checkpoint", branch, f"  checkpoint {c['n']} after {(time.time() - began) / 60:.0f} min: {c['summary']}")
+        shown[0] = max(shown[0], len(cps))
+        _line(f"Your agent is working on {branch} · {(time.time() - began) / 60:.0f} min · {shown[0]} checkpoints")
+    return tick
+
+
+def _line(text: str) -> None:
+    if sys.stdout.isatty():
+        print(f"\r\033[K{text}"[:120], end="", flush=True)
 
 
 def kick_off(goal: str, turn: int | None = None) -> str:
@@ -392,13 +434,25 @@ def _withdrawn(repo: Repo, branch: str) -> bool:
     return Store(other).withdrawn()
 
 
+def _note_shared(repo: Repo, branch: str) -> None:
+    """Remember that this log reached the remote, so that a log somebody deletes there is not pushed again."""
+    if not (repo.relay_dir / "shared" / safe_name(branch)).exists():
+        _withdrawn(repo, branch)
+
+
 def send_pending(repo: Repo, emit) -> None:
     """Push relay logs an earlier push left behind, then deliver the thread updates that were waiting on them."""
     if not repo.has_remote:
         return
     synced = set()
-    for ref in git(repo.top, "for-each-ref", "--format=%(refname)", LOCAL_REF, check=False).stdout.split():
+    rows = git(repo.top, "for-each-ref", "--format=%(refname) %(objectname)", LOCAL_REF, LOG_REF, check=False).stdout.splitlines()
+    at = dict(r.split(" ") for r in rows)
+    for ref in (r for r in at if r.startswith(LOCAL_REF)):
         branch = ref[len(LOCAL_REF):]
+        if at[ref] == at.get(LOG_REF + branch):
+            _note_shared(repo, branch)
+            synced.add(branch)
+            continue
         if _withdrawn(repo, branch):
             continue
         remote = git(repo.top, "rev-parse", "-q", "--verify", LOG_REF + branch, check=False).stdout.strip()
@@ -498,7 +552,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
         reason, resume, replies = None, False, ""
         if (
             state.get("open") and not opts.named_only and status == "active" and repo.has_remote
-            and state.get("driver") and me not in (state.get("rotation") or [])
+            and (state.get("driver") or state.get("next")) and me not in (state.get("rotation") or [])
         ):
             if join(repo, branch, me):
                 emit("joined", branch, f"joined this open relay as @{me}; a turn comes when the current one ends")
@@ -595,7 +649,7 @@ def _handle(repo: Repo, opts: Options, emit, me: str, branch: str, state: dict) 
             emit("warning", branch, f"--setup failed ({wrong}); starting the agent anyway. See {log_path}")
     prompt = RESUME_PROMPT if resume else TAKEOVER_PROMPT if takeover else PICKUP_PROMPT
     log_from = log_path.stat().st_size if log_path.exists() else 0
-    code = launch(wd, prompt, info["session"], resume, opts, log_path, me, f"{state.get('driver') or ''}:{state.get('stretch', 0)}", pid_path)
+    code = launch(wd, prompt, info["session"], resume, opts, log_path, me, f"{state.get('driver') or ''}:{state.get('stretch', 0)}", pid_path, _progress(repo, branch, state, emit))
     after = remote_states(repo).get(branch, {})
     holding = after.get("driver") == me or (not after.get("driver") and after.get("next") == me)
     with log_path.open(errors="replace") as f:
@@ -687,10 +741,24 @@ def _say(message: str) -> None:
     print(clear + message, flush=True)  # visible at once even when piped to a file
 
 
+def pause(opts: Options, me: str, repo: Repo) -> int:
+    """Seconds until the next look: short while a relay I take turns in is running, long when nothing is."""
+    mine = [s for (top, _, who), (_, s) in _states.items() if (top, who) == (str(repo.top), me) and me in (s.get("rotation") or [])]
+    live = any(s.get("status", "active") == "active" for s in mine)
+    return min(opts.interval, opts.live_interval) if live else opts.interval
+
+
 def _waiting() -> None:
     """Show that the listener is alive, on one line that keeps being redrawn."""
     if sys.stdout.isatty():
-        print(f"\r\033[KWaiting for a turn… last checked {time.strftime('%H:%M:%S')}", end="", flush=True)
+        live = [(k[1], s) for k, (_, s) in _states.items() if s.get("status", "active") != "done"]
+        what = "Waiting for a turn"
+        if live:
+            s = live[0][1]
+            cps = s.get("checkpoints") or []
+            who = f"@{s['driver']} is working" if s.get("driver") else f"waiting for @{s['next']}" if s.get("next") else "nobody is driving"
+            what = f"{who} on “{s.get('goal', '')[:40]}”" + (f" · {len(cps)} checkpoints, last: {cps[-1]['summary'][:50]}" if cps else "")
+        _line(f"{what} · checked {time.strftime('%H:%M:%S')}")
 
 
 def listen(opts: Options, once: bool = False, say=_say, started: bool = False) -> int:
@@ -713,7 +781,7 @@ def listen(opts: Options, once: bool = False, say=_say, started: bool = False) -
             if once:
                 return 0
             _waiting()
-            time.sleep(opts.interval)
+            time.sleep(pause(opts, repo.me(), repo))
     except KeyboardInterrupt:
         return 0
     finally:

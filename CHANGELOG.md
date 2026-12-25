@@ -8,6 +8,15 @@
 
 - `--setup "npm ci"` prepares the agent's own folder, which is now kept between turns, and `--max-turn` limits what your agent spends on one turn. Submodules are checked out.
 
+From measuring how fast relay is.
+
+- The next turn starts within seconds: relay looks every 6 seconds while a relay you are in is running, and every 30 otherwise.
+- Starting a relay no longer writes the whole project to disk a second time, which took 10 seconds in a repository with 50,000 files.
+- Looking for turns costs the same however many relays there have been, and checkpoints make far fewer connections.
+- The terminal shows each checkpoint as your agent makes it, and what your teammate's agent is doing while you wait.
+- `relay up` says what to add so that the agent can run this project's tests.
+- `recall` also searches checkpoints and their notes. `relay --help` starts with the four commands people use.
+
 From six live relays on real open source projects.
 
 - A teammate's message that arrives just before an agent finishes is no longer dropped: the agent has to read it first.
