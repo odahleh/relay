@@ -8,6 +8,12 @@
 
 - `--setup "npm ci"` prepares the agent's own folder, which is now kept between turns, and `--max-turn` limits what your agent spends on one turn. Submodules are checked out.
 
+From six live relays on real open source projects.
+
+- A teammate's message that arrives just before an agent finishes is no longer dropped: the agent has to read it first.
+- An agent that works for a long time without a checkpoint is told when its turn is used up. Before, turns could run to twice their size.
+- Unattended agents hand off only near the end of their turn, and are told up front which commands they may run.
+
 From about 60 untidy first runs.
 
 - When an agent asks a question, the terminal says how to answer it, also after a restart. A finished relay shows its summary and how to look at the code.

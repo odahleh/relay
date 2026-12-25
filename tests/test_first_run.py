@@ -138,6 +138,14 @@ def test_finished_shows_the_summary_and_status_still_finds_it(alice, monkeypatch
     assert cli.main(["say", "hello?"]) == 1 and "finished" in capsys.readouterr().err
 
 
+def test_the_agents_folder_goes_when_a_teammate_finishes(alice, monkeypatch):
+    start_round_robin(alice)
+    listen_as(alice, monkeypatch, "bob", "work-handoff")
+    wd = next((alice.tmp / "relay-home" / "work").glob("*/*"))
+    listen_as(alice, monkeypatch, "alice", "finish")
+    assert wd.exists() and "finished by @alice" in listen_as(alice, monkeypatch, "bob", "noop")[1][-1] and not wd.exists()
+
+
 def test_uncommitted_changes_are_mentioned_once(alice, monkeypatch):
     start_round_robin(alice)
     sh(alice.b, "git", "fetch", "-q")

@@ -86,7 +86,7 @@ def _hook() -> int:
         if data.get("transcript_path") and not lb.get("pinned") and lb.get("transcript") != data["transcript_path"]:
             lb["transcript"] = data["transcript_path"]
             relay._save_local()
-        if time.time() - lb.get("hook_checked", 0) < 45:
+        if time.time() - lb.get("hook_checked", 0) < 10:
             return 0
         lb["hook_checked"] = time.time()
         state = relay.store.load()
@@ -94,9 +94,13 @@ def _hook() -> int:
             relay._save_local()
             return 0
         line, frac = relay.budget_status(state)
+        if frac is not None and frac < 1 and not (state["people"].get(relay.me) or {}).get("budget"):
+            frac = 0  # a turn has no early warning: agents take it as a reason to stop
         level = 0 if frac is None else 2 if frac >= 1 else 1 if frac >= WARN_AT else 0
         if level > lb.get("announced", 0):
             lb["announced"] = level
+            if "QUANTUM REACHED" in line and os.environ.get("RELAY_UNATTENDED"):
+                line = line.split(" QUANTUM REACHED")[0] + " Your turn is used up: finish the edit you are on, then call checkpoint with notes for the next agent. It hands off by itself."
             event = data.get("hook_event_name") or "PostToolUse"
             print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": f"[relay] {line}"}}))
         relay._save_local()
