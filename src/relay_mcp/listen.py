@@ -65,7 +65,7 @@ LOG_REF = "refs/remotes/origin/relay-log/"
 LOCAL_REF = "refs/heads/relay-log/"
 
 
-@dataclass
+@dataclass(kw_only=True)  # by name only: inserting an option must not shift the others
 class Options:
     interval: int = 30
     live_interval: int = 6  # while a relay I am in is running: most of the wait between two turns is this
@@ -350,7 +350,7 @@ def _progress(repo: Repo, branch: str, state: dict, emit):
         for c in cps[shown[0]:]:
             emit("checkpoint", branch, f"  checkpoint {c['n']} after {(time.time() - began) / 60:.0f} min: {c['summary']}")
         shown[0] = max(shown[0], len(cps))
-        _line(f"Your agent is working on {branch} · {(time.time() - began) / 60:.0f} min · {shown[0]} checkpoints")
+        _line(f"Your agent is working on {branch} · {(time.time() - began) / 60:.0f} min · {shown[0]} checkpoint{'' if shown[0] == 1 else 's'} so far")
     return tick
 
 
@@ -757,7 +757,7 @@ def _waiting() -> None:
             s = live[0][1]
             cps = s.get("checkpoints") or []
             who = f"@{s['driver']} is working" if s.get("driver") else f"waiting for @{s['next']}" if s.get("next") else "nobody is driving"
-            what = f"{who} on “{s.get('goal', '')[:40]}”" + (f" · {len(cps)} checkpoints, last: {cps[-1]['summary'][:50]}" if cps else "")
+            what = f"{who} on “{s.get('goal', '')[:40]}”" + (f" · last checkpoint: {cps[-1]['summary'][:50]}" if len(cps) > 1 else "")
         _line(f"{what} · checked {time.strftime('%H:%M:%S')}")
 
 

@@ -238,9 +238,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.agent and args.agent.startswith(("./", "../")):  # it runs in another folder than this one
             args.agent = os.path.abspath(args.agent.split()[0]) + args.agent[len(args.agent.split()[0]):]
         opts = Options(
-            args.interval, args.grace, args.timeout, args.permission_mode, shlex.split(args.agent_args),
-            stale=args.stale, cooldown=args.cooldown, on_event=args.on_event, named_only=args.named_only, full=args.full, agent=args.agent or "claude", allow=args.allow,
-            setup=args.setup, max_turn=args.max_turn,
+            interval=args.interval, grace=args.grace, stale=args.stale, cooldown=args.cooldown, timeout=args.timeout,
+            permission_mode=args.permission_mode, agent_args=shlex.split(args.agent_args), agent=args.agent or "claude",
+            allow=args.allow, setup=args.setup, max_turn=args.max_turn, on_event=args.on_event, named_only=args.named_only, full=args.full,
         )
         try:
             if args.cmd == "up":
